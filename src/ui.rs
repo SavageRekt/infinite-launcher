@@ -51,6 +51,7 @@ pub struct LauncherApp {
     pub stats: Stats,
     pub latest: Arc<Mutex<Option<ReleaseInfo>>>,
     pub launcher_latest: Arc<Mutex<Option<String>>>,
+    pub upscaler_latest: Arc<Mutex<[Option<String>; 3]>>,
     pub bindings_text: String,
     pub budget_text: String,
 }
@@ -145,9 +146,10 @@ impl LauncherApp {
         backend::push_log(&log_tx, LogKind::Info, format!("Ready on {} ({}).", std::env::consts::OS, std::env::consts::ARCH));
         let latest: Arc<Mutex<Option<ReleaseInfo>>> = Arc::new(Mutex::new(None));
         let launcher_latest = Arc::new(Mutex::new(None));
+        let upscaler_latest: Arc<Mutex<[Option<String>; 3]>> = Arc::new(Mutex::new([None, None, None]));
         let installing = Arc::new(AtomicBool::new(false));
         {
-            let (cfg, slot, tx, busy) = (config.clone(), latest.clone(), log_tx.clone(), installing.clone());
+            let (cfg, slot, tx, busy, up_slot) = (config.clone(), latest.clone(), log_tx.clone(), installing.clone(), upscaler_latest.clone());
             let launcher_slot = launcher_latest.clone();
             std::thread::spawn(move || {
                 let tok = backend::resolve_token(&cfg.github_token);
@@ -162,6 +164,11 @@ impl LauncherApp {
                 if newer && cfg.auto_update {
                     backend::push_log(&tx, LogKind::Setup, "Auto update: installing newest release.");
                     backend::install_latest(cfg, tx, busy);
+                }
+                for (i, kind) in backend::UpscalerKind::ALL.iter().enumerate() {
+                    if let Some(r) = backend::latest_release(kind.repo(), tok.as_deref()) {
+                        up_slot.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(r.tag_name);
+                    }
                 }
             });
         }
@@ -180,6 +187,7 @@ impl LauncherApp {
             stats: backend::load_stats(),
             latest,
             launcher_latest,
+            upscaler_latest,
             bindings_text,
             budget_text,
         }
@@ -468,27 +476,50 @@ impl LauncherApp {
         card().fill(pal.card).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.label(RichText::new("3  Upscaler libraries (optional)").size(16.0).color(pal.text));
-            ui.label(RichText::new("Fetches official NVIDIA DLSS, Streamline, and AMD FSR DLLs (SHA-256 verified) directly into bin/.").size(13.0).color(pal.muted));
+            ui.label(RichText::new("Fetches and updates official NVIDIA DLSS, Streamline, and AMD FSR DLLs directly into bin/.").size(13.0).color(pal.muted));
             ui.add_space(8.0);
-            let mut missing = Vec::new();
-            for kind in backend::UpscalerKind::ALL {
-                let ok = backend::upscaler_present(&self.config, kind);
-                if !ok {
-                    missing.push(kind);
+            let latest_up = self.upscaler_latest.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut need_action = Vec::new();
+            for (i, kind) in backend::UpscalerKind::ALL.iter().enumerate() {
+                let installed_ver = backend::upscaler_version(&self.config, *kind);
+                let upstream = latest_up[i].as_deref();
+                let has_update = match (&installed_ver, upstream) {
+                    (Some(have), Some(lat)) => have == "installed" || backend::is_newer(lat, have),
+                    _ => false,
+                };
+                if installed_ver.is_none() || has_update {
+                    need_action.push(*kind);
                 }
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
-                    ui.painter().circle_filled(r.center(), 5.0, if ok { pal.success } else { pal.muted });
+                    let dot = match (&installed_ver, has_update) {
+                        (None, _) => pal.muted,
+                        (Some(_), true) => pal.warning,
+                        (Some(_), false) => pal.success,
+                    };
+                    ui.painter().circle_filled(r.center(), 5.0, dot);
                     ui.label(RichText::new(kind.label()).size(13.5).color(pal.text));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ok {
-                            ui.label(RichText::new("Installed").size(12.5).color(pal.success));
-                        } else if ui.add_enabled(!is_installing, egui::Button::new("Download").corner_radius(CornerRadius::same(16))).clicked() {
+                        let btn_text = match (&installed_ver, has_update) {
+                            (None, _) => "Download",
+                            (Some(_), true) => "Update",
+                            (Some(_), false) => "Reinstall",
+                        };
+                        if ui.add_enabled(!is_installing, egui::Button::new(btn_text).corner_radius(CornerRadius::same(16))).clicked() {
                             let cfg = self.config.clone();
                             let tx = self.log_tx.clone();
                             let busy = self.installing.clone();
-                            std::thread::spawn(move || backend::download_upscalers(cfg, vec![kind], tx, busy));
+                            let k = *kind;
+                            std::thread::spawn(move || backend::download_upscalers(cfg, vec![k], tx, busy));
                             self.tab = Tab::Logs;
+                        }
+                        if let Some(have) = &installed_ver {
+                            let status = if let Some(lat) = upstream && has_update {
+                                format!("{have} -> {lat}")
+                            } else {
+                                have.clone()
+                            };
+                            ui.label(RichText::new(status).size(12.5).color(if has_update { pal.warning } else { pal.success }));
                         }
                     });
                 });
@@ -496,14 +527,28 @@ impl LauncherApp {
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if !missing.is_empty()
-                    && ui.add_enabled(!is_installing, egui::Button::new(RichText::new("Download all missing").size(14.0).color(pal.primary_text)).fill(pal.primary_fill).corner_radius(CornerRadius::same(20)).min_size(Vec2::new(0.0, 36.0))).clicked()
+                if !need_action.is_empty()
+                    && ui.add_enabled(!is_installing, egui::Button::new(RichText::new("Download / Update all").size(14.0).color(pal.primary_text)).fill(pal.primary_fill).corner_radius(CornerRadius::same(20)).min_size(Vec2::new(0.0, 36.0))).clicked()
                 {
                     let cfg = self.config.clone();
                     let tx = self.log_tx.clone();
                     let busy = self.installing.clone();
-                    std::thread::spawn(move || backend::download_upscalers(cfg, missing, tx, busy));
+                    std::thread::spawn(move || backend::download_upscalers(cfg, need_action, tx, busy));
                     self.tab = Tab::Logs;
+                }
+                if pill(ui, "Check updates", false, pal).clicked() {
+                    let tok_cfg = self.config.github_token.clone();
+                    let up_slot = self.upscaler_latest.clone();
+                    let tx = self.log_tx.clone();
+                    std::thread::spawn(move || {
+                        let tok = backend::resolve_token(&tok_cfg);
+                        for (i, kind) in backend::UpscalerKind::ALL.iter().enumerate() {
+                            if let Some(r) = backend::latest_release(kind.repo(), tok.as_deref()) {
+                                up_slot.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(r.tag_name.clone());
+                                backend::push_log(&tx, LogKind::Info, format!("{} latest: {}", kind.label(), r.tag_name));
+                            }
+                        }
+                    });
                 }
                 if pill(ui, "Open bin folder", false, pal).clicked() {
                     let bin = self.config.install_dir.join("bin");

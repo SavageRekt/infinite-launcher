@@ -100,9 +100,25 @@ impl UpscalerKind {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Dlss => "NVIDIA DLSS 310.9.16 (~59 MB)",
-            Self::Fsr => "AMD FSR 2.4.0 (~84 MB)",
-            Self::Streamline => "NVIDIA Streamline 2.14.16 (276 MB -> 10 MB)",
+            Self::Dlss => "NVIDIA DLSS (~59 MB)",
+            Self::Fsr => "AMD FSR (~84 MB)",
+            Self::Streamline => "NVIDIA Streamline (276 MB -> 10 MB)",
+        }
+    }
+
+    pub fn repo(self) -> &'static str {
+        match self {
+            Self::Dlss => "NVIDIA/DLSS",
+            Self::Fsr => "GPUOpen-LibrariesAndSDKs/FidelityFX-SDK",
+            Self::Streamline => "NVIDIA-RTX/Streamline",
+        }
+    }
+
+    pub fn pinned_tag(self) -> &'static str {
+        match self {
+            Self::Dlss => "v310.9.16",
+            Self::Fsr => "v2.4.0",
+            Self::Streamline => "v2.14.16",
         }
     }
 
@@ -139,12 +155,26 @@ pub fn upscaler_present(cfg: &AppConfig, kind: UpscalerKind) -> bool {
     kind.files().iter().all(|f| dir.join(f).exists())
 }
 
+pub fn upscaler_version(cfg: &AppConfig, kind: UpscalerKind) -> Option<String> {
+    if !upscaler_present(cfg, kind) {
+        return None;
+    }
+    let path = cfg.install_dir.join("bin").join(kind.folder()).join("VERSION");
+    Some(
+        std::fs::read_to_string(path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "installed".to_string()),
+    )
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn download_verified(url: &str, dest: &Path, expected_sha256: &str, tx: &Sender<LogEntry>) -> Result<(), String> {
+fn download_upscaler_file(url: &str, dest: &Path, expected_sha256: Option<&str>, expect_pe: bool, tx: &Sender<LogEntry>) -> Result<(), String> {
     if let Some(p) = dest.parent() {
         let _ = std::fs::create_dir_all(p);
     }
@@ -156,51 +186,66 @@ fn download_verified(url: &str, dest: &Path, expected_sha256: &str, tx: &Sender<
         .map_err(|e| format!("Download failed: {e}"))?;
     let mut bytes = Vec::new();
     resp.into_reader().read_to_end(&mut bytes).map_err(|e| format!("Read failed: {e}"))?;
-    let got = sha256_hex(&bytes);
-    if !got.eq_ignore_ascii_case(expected_sha256) {
-        let _ = std::fs::remove_file(&part);
-        return Err(format!("SHA-256 mismatch for {}: expected {expected_sha256}, got {got}", dest.display()));
+    if bytes.is_empty() {
+        return Err(format!("Empty response for {}", dest.display()));
+    }
+    if expect_pe && !bytes.starts_with(b"MZ") {
+        return Err(format!("Downloaded {} is not a valid Windows DLL", dest.display()));
+    }
+    if let Some(sha) = expected_sha256 {
+        let got = sha256_hex(&bytes);
+        if !got.eq_ignore_ascii_case(sha) {
+            let _ = std::fs::remove_file(&part);
+            return Err(format!("SHA-256 mismatch for {}: expected {sha}, got {got}", dest.display()));
+        }
     }
     std::fs::write(&part, &bytes).map_err(|e| format!("Write failed: {e}"))?;
     if dest.exists() {
         let _ = std::fs::remove_file(dest);
     }
     std::fs::rename(&part, dest).map_err(|e| format!("Rename failed: {e}"))?;
-    push_log(tx, LogKind::Info, format!("Verified & saved {} ({:.1} MB)", dest.file_name().unwrap_or_default().to_string_lossy(), bytes.len() as f64 / 1_048_576.0));
+    push_log(tx, LogKind::Info, format!("Saved {} ({:.1} MB)", dest.file_name().unwrap_or_default().to_string_lossy(), bytes.len() as f64 / 1_048_576.0));
     Ok(())
 }
 
-fn install_one_upscaler(cfg: &AppConfig, kind: UpscalerKind, tx: &Sender<LogEntry>) -> Result<(), String> {
+fn install_one_upscaler(cfg: &AppConfig, kind: UpscalerKind, tx: &Sender<LogEntry>) -> Result<String, String> {
     let dir = cfg.install_dir.join("bin").join(kind.folder());
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let tok = resolve_token(&cfg.github_token);
+    let rel = latest_release(kind.repo(), tok.as_deref());
+    let tag = rel.as_ref().map_or_else(|| kind.pinned_tag().to_string(), |r| r.tag_name.clone());
+    let is_pinned = tag == kind.pinned_tag();
+
     match kind {
         UpscalerKind::Dlss => {
-            let url = "https://github.com/NVIDIA/DLSS/raw/9981c6350dc58c0ce21f024fd65e31e851c31689/lib/Windows_x86_64/rel/nvngx_dlss.dll";
-            let sha = "d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e";
-            let dest = dir.join("nvngx_dlss.dll");
-            if !dest.exists() {
-                download_verified(url, &dest, sha, tx)?;
-            }
+            let url = format!("https://github.com/NVIDIA/DLSS/raw/{tag}/lib/Windows_x86_64/rel/nvngx_dlss.dll");
+            let sha = is_pinned.then_some("d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e");
+            download_upscaler_file(&url, &dir.join("nvngx_dlss.dll"), sha, true, tx)?;
         }
         UpscalerKind::Fsr => {
-            let base = "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/raw/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX/signedbin";
+            let base = format!("https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/raw/{tag}/Kits/FidelityFX/signedbin");
             let entries = [
                 ("amd_fidelityfx_loader_dx12.dll", "e2191d3c0828be45eb8affd4e3ec0378f2293adc345b772a7170edcf3b021ecb"),
                 ("amd_fidelityfx_upscaler_dx12.dll", "aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc543b4ccace"),
                 ("amd_fidelityfx_framegeneration_dx12.dll", "e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6"),
             ];
             for (name, sha) in entries {
-                let dest = dir.join(name);
-                if !dest.exists() {
-                    download_verified(&format!("{base}/{name}"), &dest, sha, tx)?;
-                }
+                download_upscaler_file(&format!("{base}/{name}"), &dir.join(name), is_pinned.then_some(sha), true, tx)?;
             }
         }
         UpscalerKind::Streamline => {
-            let url = "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip";
-            let sha = "32041e51db0cab709a271b72a352281b690c2abbd669a827809401a5dd23956b";
+            let url = rel
+                .as_ref()
+                .and_then(|r| {
+                    r.assets
+                        .iter()
+                        .find(|a| a.name.ends_with(".zip") && !a.name.contains("aarch64") && !a.name.contains("arm64"))
+                        .map(|a| a.browser_download_url.clone())
+                })
+                .unwrap_or_else(|| format!("https://github.com/NVIDIA-RTX/Streamline/releases/download/{tag}/streamline-sdk-{tag}.zip"));
+            let sha = is_pinned.then_some("32041e51db0cab709a271b72a352281b690c2abbd669a827809401a5dd23956b");
             let archive_path = dir.join("streamline-sdk.zip");
-            download_verified(url, &archive_path, sha, tx)?;
+            download_upscaler_file(&url, &archive_path, sha, false, tx)?;
             let file = std::fs::File::open(&archive_path).map_err(|e| e.to_string())?;
             let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
             for name in kind.files() {
@@ -214,10 +259,11 @@ fn install_one_upscaler(cfg: &AppConfig, kind: UpscalerKind, tx: &Sender<LogEntr
                 std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
             }
             let _ = std::fs::remove_file(&archive_path);
-            push_log(tx, LogKind::Info, format!("Extracted Streamline DLLs into {}", dir.display()));
+            push_log(tx, LogKind::Info, format!("Extracted Streamline {tag} DLLs into {}", dir.display()));
         }
     }
-    Ok(())
+    let _ = std::fs::write(dir.join("VERSION"), &tag);
+    Ok(tag)
 }
 
 pub fn download_upscalers(cfg: AppConfig, kinds: Vec<UpscalerKind>, tx: Sender<LogEntry>, busy: Arc<AtomicBool>) {
@@ -233,12 +279,10 @@ pub fn download_upscalers(cfg: AppConfig, kinds: Vec<UpscalerKind>, tx: Sender<L
     let _guard = Guard(busy);
 
     for kind in kinds {
-        if upscaler_present(&cfg, kind) {
-            continue;
-        }
-        push_log(&tx, LogKind::Setup, format!("Installing {}...", kind.label()));
-        if let Err(e) = install_one_upscaler(&cfg, kind, &tx) {
-            push_log(&tx, LogKind::Error, format!("{} failed: {e}", kind.label()));
+        push_log(&tx, LogKind::Setup, format!("Fetching latest {}...", kind.label()));
+        match install_one_upscaler(&cfg, kind, &tx) {
+            Ok(tag) => push_log(&tx, LogKind::Info, format!("{} ready ({tag}).", kind.label())),
+            Err(e) => push_log(&tx, LogKind::Error, format!("{} failed: {e}", kind.label())),
         }
     }
 }
