@@ -41,6 +41,8 @@ impl Tab {
 pub struct LauncherApp {
     pub config: AppConfig,
     pub tab: Tab,
+    pub prev_tab: Tab,
+    pub tab_switched_at: f64,
     pub wine_ok: bool,
     pub running: RunningChild,
     pub installing: Arc<AtomicBool>,
@@ -120,18 +122,32 @@ fn draw_icon(p: &egui::Painter, c: egui::Pos2, tab: Tab, col: Color32) {
     }
 }
 
-/// The Infinite mark: two linked rings on a gradient disc.
+/// The Infinite mark: two linked rings on a spinning gradient disc.
 fn logo(ui: &mut Ui, pal: &Palette) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(54.0), Sense::hover());
     let c = rect.center();
+    let t = ui.ctx().input(|i| i.time) as f32;
     let p = ui.painter();
-    p.circle_filled(c, 27.0, lerp_color(pal.accent_a, pal.accent_b, 0.5));
-    p.circle_filled(c - Vec2::new(5.0, 0.0), 27.0, Color32::TRANSPARENT);
-    p.circle_filled(c + Vec2::new(8.0, 0.0), 19.0, lerp_color(pal.accent_b, Color32::BLACK, 0.15));
-    p.circle_filled(c - Vec2::new(8.0, 0.0), 19.0, lerp_color(pal.accent_a, Color32::BLACK, 0.05));
+
+    let mut mesh = egui::Mesh::default();
+    let segs = 36usize;
+    let r = 27.0_f32;
+    mesh.colored_vertex(c, lerp_color(pal.accent_a, pal.accent_b, 0.5));
+    for i in 0..=segs {
+        let a = (i as f32) * std::f32::consts::TAU / (segs as f32);
+        let pos = c + Vec2::new(a.cos() * r, a.sin() * r);
+        let mix = 0.5 + 0.5 * (a - t * 1.4).sin();
+        mesh.colored_vertex(pos, lerp_color(pal.accent_a, pal.accent_b, mix));
+    }
+    for i in 1..=segs {
+        mesh.add_triangle(0, i as u32, (i + 1) as u32);
+    }
+    p.add(egui::Shape::mesh(mesh));
+
     let s = Stroke::new(3.0_f32, Color32::WHITE);
     p.circle_stroke(c - Vec2::new(6.5, 0.0), 8.0, s);
     p.circle_stroke(c + Vec2::new(6.5, 0.0), 8.0, s);
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
 }
 
 fn fmt_time(secs: u64) -> String {
@@ -174,9 +190,12 @@ impl LauncherApp {
         }
         let bindings_text = backend::read_bindings(&config);
         let budget_text = if config.stream_budget == "default" { String::new() } else { config.stream_budget.clone() };
+        let start_tab = initial_tab.unwrap_or(Tab::Play);
         Self {
             config,
-            tab: initial_tab.unwrap_or(Tab::Play),
+            tab: start_tab,
+            prev_tab: start_tab,
+            tab_switched_at: -1.0,
             wine_ok,
             running: Arc::new(Mutex::new(None)),
             installing,
@@ -244,19 +263,24 @@ impl LauncherApp {
     fn nav_item(&mut self, ui: &mut Ui, tab: Tab, pal: &Palette) {
         let selected = self.tab == tab;
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(76.0, 62.0), Sense::click());
-        let pr = Rect::from_center_size(rect.center_top() + Vec2::new(0.0, 17.0), Vec2::new(60.0, 32.0));
-        if selected {
-            ui.painter().rect_filled(pr, CornerRadius::same(16), pal.card_hi);
-        } else if resp.hovered() {
-            ui.painter().rect_filled(pr, CornerRadius::same(16), pal.card);
+        let sel_t = ui.ctx().animate_bool_with_time(egui::Id::new(("nav_sel", tab as u8)), selected, 0.16);
+        let hov_t = ui.ctx().animate_bool_with_time(egui::Id::new(("nav_hov", tab as u8)), resp.hovered(), 0.12);
+        let w = 44.0 + 16.0 * sel_t.max(hov_t * 0.6);
+        let pr = Rect::from_center_size(rect.center_top() + Vec2::new(0.0, 17.0), Vec2::new(w, 32.0));
+        let bg_alpha = (sel_t.max(hov_t * 0.55) * 255.0) as u8;
+        if bg_alpha > 0 {
+            let base = lerp_color(pal.card, pal.card_hi, sel_t);
+            let fill = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), bg_alpha);
+            ui.painter().rect_filled(pr, CornerRadius::same(16), fill);
         }
-        draw_icon(ui.painter(), pr.center(), tab, if selected { pal.text } else { pal.muted });
+        let fg = lerp_color(pal.muted, pal.text, sel_t.max(hov_t * 0.65));
+        draw_icon(ui.painter(), pr.center(), tab, fg);
         ui.painter().text(
             rect.center_bottom() - Vec2::new(0.0, 10.0),
             Align2::CENTER_CENTER,
             tab.label(),
             FontId::proportional(11.5),
-            if selected { pal.text } else { pal.muted },
+            fg,
         );
         if resp.clicked() {
             self.tab = tab;
@@ -327,7 +351,10 @@ impl LauncherApp {
         });
         let hr = hero.response.rect;
         let line = Rect::from_min_max(egui::pos2(hr.left() + 26.0, hr.bottom() - 4.0), egui::pos2(hr.right() - 26.0, hr.bottom() - 2.0));
-        gradient_h(ui.painter(), line, lerp_color(pal.card, a, 0.75), lerp_color(pal.card, b, 0.75));
+        let phase = 0.5 + 0.5 * ((ui.ctx().input(|i| i.time) as f32) * 0.7).sin();
+        let c_left = lerp_color(lerp_color(pal.card, a, 0.75), lerp_color(pal.card, b, 0.75), phase * 0.35);
+        let c_right = lerp_color(lerp_color(pal.card, b, 0.75), lerp_color(pal.card, a, 0.75), phase * 0.35);
+        gradient_h(ui.painter(), line, c_left, c_right);
 
         ui.add_space(14.0);
         let stats = [
@@ -812,6 +839,21 @@ impl eframe::App for LauncherApp {
         let pal = Palette::from_settings(&self.config.theme);
         pal.apply(ctx, self.config.theme.dark_mode);
 
+        let now = ctx.input(|i| i.time);
+        if self.tab != self.prev_tab {
+            self.prev_tab = self.tab;
+            self.tab_switched_at = now;
+        }
+        let raw = if self.tab_switched_at < 0.0 {
+            1.0_f32
+        } else {
+            ((now - self.tab_switched_at).max(0.0) / 0.18).min(1.0) as f32
+        };
+        let ease = raw * raw * (3.0 - 2.0 * raw);
+        if raw < 1.0 {
+            ctx.request_repaint();
+        }
+
         egui::SidePanel::left("nav").exact_width(100.0).resizable(false).frame(Frame::new().fill(pal.window)).show(ctx, |ui| self.sidebar(ui, &pal));
 
         egui::CentralPanel::default()
@@ -819,6 +861,8 @@ impl eframe::App for LauncherApp {
             .show(ctx, |ui| {
                 Frame::new().fill(pal.panel).corner_radius(CornerRadius::same(26)).inner_margin(Margin::same(18)).show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
+                    ui.multiply_opacity(ease);
+                    ui.add_space((1.0 - ease) * 8.0);
                     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.tab {
                         Tab::Play => self.play_page(ui, &pal),
                         Tab::Setup => self.setup_page(ui, &pal),
