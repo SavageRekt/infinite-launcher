@@ -29,6 +29,8 @@ pub struct LogEntry {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReleaseAsset {
     pub name: String,
+    #[serde(default)]
+    pub url: String,
     pub browser_download_url: String,
 }
 
@@ -96,23 +98,56 @@ pub fn component_present(cfg: &AppConfig, folder: &str, file: &str) -> bool {
     cfg.install_dir.join("bin").join(folder).join(file).exists()
 }
 
-pub fn fetch_releases(repo: &str) -> Result<Vec<ReleaseInfo>, String> {
+pub fn resolve_token(cfg_token: &str) -> Option<String> {
+    let t = cfg_token.trim();
+    if !t.is_empty() {
+        return Some(t.to_string());
+    }
+    for var in ["GITHUB_TOKEN", "GH_TOKEN"] {
+        if let Ok(val) = std::env::var(var)
+            && !val.trim().is_empty()
+        {
+            return Some(val.trim().to_string());
+        }
+    }
+    if let Ok(out) = Command::new("gh").args(["auth", "token"]).stderr(Stdio::null()).output()
+        && out.status.success()
+    {
+        let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !tok.is_empty() {
+            return Some(tok);
+        }
+    }
+    None
+}
+
+pub fn fetch_releases(repo: &str, token: Option<&str>) -> Result<Vec<ReleaseInfo>, String> {
     let url = format!("https://api.github.com/repos/{repo}/releases?per_page=15");
-    ureq::get(&url)
+    let mut req = ureq::get(&url)
         .set("User-Agent", "InfiniteLauncher/0.2")
-        .set("Accept", "application/vnd.github+json")
-        .call()
+        .set("Accept", "application/vnd.github+json");
+    if let Some(tok) = token {
+        req = req.set("Authorization", &format!("Bearer {tok}"));
+    }
+    req.call()
         .map_err(|e| format!("Release lookup failed: {e}"))?
         .into_json::<Vec<ReleaseInfo>>()
         .map_err(|e| format!("Release parse failed: {e}"))
 }
 
-fn download(url: &str, dest: &Path, tx: &Sender<LogEntry>) -> Result<(), String> {
+fn download(url: &str, dest: &Path, token: Option<&str>, octet_stream: bool, tx: &Sender<LogEntry>) -> Result<(), String> {
     if let Some(p) = dest.parent() {
         let _ = std::fs::create_dir_all(p);
     }
     push_log(tx, LogKind::Setup, format!("Downloading {url}"));
-    let resp = ureq::get(url).set("User-Agent", "InfiniteLauncher/0.2").call().map_err(|e| format!("Download failed: {e}"))?;
+    let mut req = ureq::get(url).set("User-Agent", "InfiniteLauncher/0.2");
+    if octet_stream {
+        req = req.set("Accept", "application/octet-stream");
+    }
+    if let Some(tok) = token {
+        req = req.set("Authorization", &format!("Bearer {tok}"));
+    }
+    let resp = req.call().map_err(|e| format!("Download failed: {e}"))?;
     let mut bytes = Vec::new();
     resp.into_reader().read_to_end(&mut bytes).map_err(|e| format!("Read failed: {e}"))?;
     std::fs::write(dest, &bytes).map_err(|e| format!("Write failed: {e}"))?;
@@ -162,15 +197,28 @@ pub fn install_latest(cfg: AppConfig, tx: Sender<LogEntry>, busy: Arc<AtomicBool
     let _guard = Guard(busy);
 
     push_log(&tx, LogKind::Setup, "Looking up the latest release...");
-    let releases = match fetch_releases(&cfg.release_repo) {
+    let token = resolve_token(&cfg.github_token);
+    let releases = match fetch_releases(&cfg.release_repo, token.as_deref()) {
         Ok(r) => r,
-        Err(e) => return push_log(&tx, LogKind::Error, e),
+        Err(e) => {
+            if e.contains("404") && token.is_none() {
+                push_log(&tx, LogKind::Error, format!("{e} (if the repo is private, add a GitHub token in Settings or use Install from .zip)"));
+            } else {
+                push_log(&tx, LogKind::Error, e);
+            }
+            return;
+        }
     };
     let Some((rel, asset)) = releases.iter().find_map(|r| r.assets.iter().find(|a| a.name.ends_with(".zip")).map(|a| (r, a))) else {
         return push_log(&tx, LogKind::Error, "No release with a .zip package was found.");
     };
     let zip_path = cfg.install_dir.join(&asset.name);
-    if let Err(e) = download(&asset.browser_download_url, &zip_path, &tx) {
+    let (dl_url, octet) = if token.is_some() && !asset.url.is_empty() {
+        (asset.url.as_str(), true)
+    } else {
+        (asset.browser_download_url.as_str(), false)
+    };
+    if let Err(e) = download(dl_url, &zip_path, token.as_deref(), octet, &tx) {
         return push_log(&tx, LogKind::Error, e);
     }
     let bin = cfg.install_dir.join("bin");
@@ -187,9 +235,35 @@ pub fn install_latest(cfg: AppConfig, tx: Sender<LogEntry>, busy: Arc<AtomicBool
     push_log(&tx, LogKind::Info, format!("Installed release {}.", rel.tag_name));
 }
 
+pub fn install_from_zip(cfg: AppConfig, zip_path: PathBuf, tx: Sender<LogEntry>, busy: Arc<AtomicBool>) {
+    if busy.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    struct Guard(Arc<AtomicBool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let _guard = Guard(busy);
+
+    push_log(&tx, LogKind::Setup, format!("Unpacking {}...", zip_path.display()));
+    let bin = cfg.install_dir.join("bin");
+    if let Err(e) = extract(&zip_path, &bin) {
+        return push_log(&tx, LogKind::Error, format!("Unpack failed: {e}"));
+    }
+    let _ = std::fs::write(cfg.install_dir.join("VERSION"), "local");
+    let bindings = cfg.install_dir.join("bindings.ini");
+    if !bindings.exists() {
+        let _ = std::fs::write(&bindings, default_bindings());
+    }
+    write_options(&cfg);
+    push_log(&tx, LogKind::Info, "Installed from local .zip.");
+}
+
 /// Newest release of a repo: tag and notes.
-pub fn latest_release(repo: &str) -> Option<ReleaseInfo> {
-    fetch_releases(repo).ok()?.into_iter().next()
+pub fn latest_release(repo: &str, token: Option<&str>) -> Option<ReleaseInfo> {
+    fetch_releases(repo, token).ok()?.into_iter().next()
 }
 
 /// Whether `latest` is a newer version than `have` (dotted numbers, a leading v allowed).

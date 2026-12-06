@@ -8,13 +8,13 @@ A fast, focused compatibility launcher written in Rust for **Linux** and **Windo
 
 ## Features
 
-- **One-click install & update:** Downloads the newest release archive, unpacks it cleanly (guarded against concurrent installs), checks for updates on startup, and supports optional auto-update.
+- **One-click install & update:** Downloads the newest release archive (supporting public or private repos via `gh` CLI / token, plus local `.zip` install), unpacks it cleanly, checks for updates on startup, and supports optional auto-update.
 - **Play / Stop & profiles:** Launch with Profile X or Profile S, with play time, launch counter, and last-played tracking.
 - **Graphics (`options.ini`):** Frame-rate cap (30 / 40 / 60), output resolution, owned add-ons, streaming memory budget, and intro video toggle.
 - **Controls (`bindings.ini`):** Enable/disable mouse & keyboard mapping and edit `bindings.ini` directly in the app.
 - **Setup checklist & release notes:** Verifies the game folder, runtime install state, update status, and Wine/Proton availability, and shows release notes on the home page.
 - **Virtualized live logs:** Smooth, crash-free log viewer under heavy compile/shader load, plus `play.log` written per session.
-- **Maintenance & themes:** One-click shader cache cleanup, log/data folder shortcuts, Dark/Light mode, six accent presets, and adjustable glow.
+- **Maintenance & themes:** One-click shader cache cleanup, log/data folder shortcuts, Dark/Light mode, and six subtle accent presets.
 
 | Setup | Graphics |
 |---|---|

@@ -11,7 +11,7 @@ use egui::{
 
 use crate::backend::{self, LogEntry, LogKind, ReleaseInfo, RunningChild, Stats};
 use crate::config::{AppConfig, FRAME_RATES, Licenses, Profile, RESOLUTIONS};
-use crate::theme::{AccentPreset, GradientLevel, Palette, gradient_h, lerp_color};
+use crate::theme::{AccentPreset, Palette, gradient_h, lerp_color};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -150,9 +150,10 @@ impl LauncherApp {
             let (cfg, slot, tx, busy) = (config.clone(), latest.clone(), log_tx.clone(), installing.clone());
             let launcher_slot = launcher_latest.clone();
             std::thread::spawn(move || {
+                let tok = backend::resolve_token(&cfg.github_token);
                 *launcher_slot.lock().unwrap_or_else(|e| e.into_inner()) =
-                    backend::latest_release(crate::config::LAUNCHER_REPO).map(|r| r.tag_name);
-                let rel = backend::latest_release(&cfg.release_repo);
+                    backend::latest_release(crate::config::LAUNCHER_REPO, None).map(|r| r.tag_name);
+                let rel = backend::latest_release(&cfg.release_repo, tok.as_deref());
                 let newer = match (&rel, cfg.installed_version()) {
                     (Some(r), Some(have)) => backend::is_newer(&r.tag_name, &have),
                     _ => false,
@@ -274,7 +275,7 @@ impl LauncherApp {
             ui.add_space(8.0);
         }
 
-        let hero = card().fill(lerp_color(pal.card, a, pal.mix * 0.4)).show(ui, |ui| {
+        let hero = card().fill(pal.card).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.set_min_height(170.0);
             ui.label(RichText::new(if ready { "Ready to play" } else { "Setup needed" }).size(13.0).color(pal.muted));
@@ -317,10 +318,8 @@ impl LauncherApp {
             });
         });
         let hr = hero.response.rect;
-        let strip = Rect::from_min_max(hr.left_top() + Vec2::new(0.0, 24.0), hr.right_bottom() - Vec2::new(0.0, 24.0));
-        gradient_h(ui.painter(), strip, Color32::from_rgba_unmultiplied(a.r(), a.g(), a.b(), (pal.mix * 90.0) as u8), Color32::from_rgba_unmultiplied(b.r(), b.g(), b.b(), (pal.mix * 120.0) as u8));
-        let line = Rect::from_min_max(egui::pos2(hr.left() + 26.0, hr.bottom() - 4.0), egui::pos2(hr.right() - 26.0, hr.bottom() - 1.5));
-        gradient_h(ui.painter(), line, lerp_color(pal.card, a, 0.9), lerp_color(pal.card, b, 0.9));
+        let line = Rect::from_min_max(egui::pos2(hr.left() + 26.0, hr.bottom() - 4.0), egui::pos2(hr.right() - 26.0, hr.bottom() - 2.0));
+        gradient_h(ui.painter(), line, lerp_color(pal.card, a, 0.75), lerp_color(pal.card, b, 0.75));
 
         ui.add_space(14.0);
         let stats = [
@@ -448,6 +447,15 @@ impl LauncherApp {
                 };
                 if ui.add_enabled(!is_installing, egui::Button::new(RichText::new(label).size(14.0).color(pal.primary_text)).fill(pal.primary_fill).corner_radius(CornerRadius::same(20)).min_size(Vec2::new(0.0, 38.0))).clicked() {
                     self.start_install();
+                }
+                if ui.add_enabled(!is_installing, egui::Button::new(RichText::new("Install from .zip").size(14.0).color(pal.text)).fill(pal.card_hi).corner_radius(CornerRadius::same(20)).min_size(Vec2::new(0.0, 38.0))).clicked()
+                    && let Some(zip) = rfd::FileDialog::new().add_filter("Zip archive", &["zip"]).pick_file()
+                {
+                    let cfg = self.config.clone();
+                    let tx = self.log_tx.clone();
+                    let busy = self.installing.clone();
+                    std::thread::spawn(move || backend::install_from_zip(cfg, zip, tx, busy));
+                    self.tab = Tab::Logs;
                 }
                 if pill(ui, "Open folder", false, pal).clicked() {
                     let _ = std::fs::create_dir_all(&self.config.install_dir);
@@ -615,14 +623,6 @@ impl LauncherApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     changed |= ui.checkbox(&mut self.config.theme.dark_mode, "Dark mode").changed();
-                    ui.add_space(14.0);
-                    ui.label(RichText::new("Glow").color(pal.muted));
-                    for l in GradientLevel::ALL {
-                        if choice(ui, l.label(), self.config.theme.gradient_level == l, pal).clicked() {
-                            self.config.theme.gradient_level = l;
-                            changed = true;
-                        }
-                    }
                 });
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
@@ -666,6 +666,9 @@ impl LauncherApp {
                     ui.end_row();
                     ui.label("Release source");
                     changed |= ui.text_edit_singleline(&mut self.config.release_repo).changed();
+                    ui.end_row();
+                    ui.label("GitHub token");
+                    changed |= ui.add(egui::TextEdit::singleline(&mut self.config.github_token).password(true).hint_text("optional (for private repos)")).changed();
                     ui.end_row();
                 });
                 ui.add_space(4.0);
