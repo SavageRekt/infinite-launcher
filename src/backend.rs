@@ -562,9 +562,19 @@ pub fn dir_size_mb(path: &Path) -> u64 {
 
 fn apply_env(cmd: &mut Command, cfg: &AppConfig) {
     let root = &cfg.install_dir;
-    let (cache, data) = (root.join("cache"), root.join("data"));
-    let _ = std::fs::create_dir_all(&cache);
-    let _ = std::fs::create_dir_all(&data);
+    let (cache, data, logs) = (root.join("cache"), root.join("data"), root.join("logs"));
+    for dir in [
+        &cache,
+        &data,
+        &logs,
+        &cache.join("ngx"),
+        &cache.join("nv_cache"),
+        &cache.join("vkd3d_cache"),
+        &cache.join("pipelines"),
+        &cache.join("shaders"),
+    ] {
+        let _ = std::fs::create_dir_all(dir);
+    }
     for (k, _) in std::env::vars() {
         if k.starts_with("LARP_") {
             cmd.env_remove(k);
@@ -577,6 +587,10 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig) {
         cmd.env("LARP_RESOLUTION", &cfg.resolution);
     }
     let bin = root.join("bin");
+    let shader_replace = bin.join("shader-replace");
+    if shader_replace.exists() {
+        cmd.env("LARP_SHADER_REPLACE", to_wine_path(&shader_replace));
+    }
     cmd.env("LARP_DLSS_PATH", to_wine_path(&bin.join("dlss")));
     cmd.env("LARP_FSR_PATH", to_wine_path(&bin.join("fsr")));
     cmd.env("LARP_STREAMLINE_DIR", to_wine_path(&bin.join("streamline")));
