@@ -1,4 +1,6 @@
+use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -10,8 +12,6 @@ use egui::{
 use crate::backend::{self, LogEntry, LogKind, ReleaseInfo, RunningChild, Stats};
 use crate::config::{AppConfig, FRAME_RATES, Licenses, Profile, RESOLUTIONS};
 use crate::theme::{AccentPreset, GradientLevel, Palette, gradient_h, lerp_color};
-
-pub const GAME_TITLE: &str = "Infinite";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -43,9 +43,10 @@ pub struct LauncherApp {
     pub tab: Tab,
     pub wine_ok: bool,
     pub running: RunningChild,
+    pub installing: Arc<AtomicBool>,
     pub log_tx: Sender<LogEntry>,
     pub log_rx: Receiver<LogEntry>,
-    pub logs: Vec<LogEntry>,
+    pub logs: VecDeque<LogEntry>,
     pub log_filter: Option<LogKind>,
     pub stats: Stats,
     pub latest: Arc<Mutex<Option<ReleaseInfo>>>,
@@ -144,8 +145,9 @@ impl LauncherApp {
         backend::push_log(&log_tx, LogKind::Info, format!("Ready on {} ({}).", std::env::consts::OS, std::env::consts::ARCH));
         let latest: Arc<Mutex<Option<ReleaseInfo>>> = Arc::new(Mutex::new(None));
         let launcher_latest = Arc::new(Mutex::new(None));
+        let installing = Arc::new(AtomicBool::new(false));
         {
-            let (cfg, slot, tx) = (config.clone(), latest.clone(), log_tx.clone());
+            let (cfg, slot, tx, busy) = (config.clone(), latest.clone(), log_tx.clone(), installing.clone());
             let launcher_slot = launcher_latest.clone();
             std::thread::spawn(move || {
                 *launcher_slot.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -157,8 +159,8 @@ impl LauncherApp {
                 };
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = rel;
                 if newer && cfg.auto_update {
-                    backend::push_log(&tx, LogKind::Setup, "Auto update: installing the newest Infinite.");
-                    backend::install_latest(cfg, tx);
+                    backend::push_log(&tx, LogKind::Setup, "Auto update: installing newest release.");
+                    backend::install_latest(cfg, tx, busy);
                 }
             });
         }
@@ -169,9 +171,10 @@ impl LauncherApp {
             tab: initial_tab.unwrap_or(Tab::Play),
             wine_ok,
             running: Arc::new(Mutex::new(None)),
+            installing,
             log_tx,
             log_rx,
-            logs: Vec::new(),
+            logs: VecDeque::new(),
             log_filter: None,
             stats: backend::load_stats(),
             latest,
@@ -203,9 +206,13 @@ impl LauncherApp {
     }
 
     fn start_install(&mut self) {
+        if self.installing.load(Ordering::Acquire) {
+            return;
+        }
         let cfg = self.config.clone();
         let tx = self.log_tx.clone();
-        std::thread::spawn(move || backend::install_latest(cfg, tx));
+        let busy = self.installing.clone();
+        std::thread::spawn(move || backend::install_latest(cfg, tx, busy));
         self.tab = Tab::Logs;
     }
 
@@ -272,9 +279,9 @@ impl LauncherApp {
             ui.set_min_height(170.0);
             ui.label(RichText::new(if ready { "Ready to play" } else { "Setup needed" }).size(13.0).color(pal.muted));
             ui.add_space(4.0);
-            ui.label(RichText::new(GAME_TITLE).size(38.0).color(pal.text));
+            ui.label(RichText::new("Play").size(38.0).color(pal.text));
             let ver = self.config.installed_version().unwrap_or_else(|| "not installed".to_string());
-            ui.label(RichText::new(format!("Infinite \u{b7} {ver} \u{b7} {}", self.config.profile.label())).size(14.0).color(pal.muted));
+            ui.label(RichText::new(format!("{ver} \u{b7} {}", self.config.profile.label())).size(14.0).color(pal.muted));
             ui.add_space(16.0);
             ui.horizontal(|ui| {
                 if running {
@@ -345,7 +352,7 @@ impl LauncherApp {
         let upd = self.update_available();
         let rows: Vec<(String, bool, Tab)> = vec![
             ("Game folder configured".to_string(), self.config.game_found(), Tab::Setup),
-            ("Infinite installed".to_string(), self.config.installed(), Tab::Setup),
+            ("Runtime installed".to_string(), self.config.installed(), Tab::Setup),
             (match &upd { Some(t) => format!("Up to date (update {t} available)"), None => "Up to date".into() }, upd.is_none() && self.config.installed(), Tab::Setup),
             ("Wine / Proton found".to_string(), self.wine_ok, Tab::Settings),
         ];
@@ -414,9 +421,10 @@ impl LauncherApp {
         ui.add_space(12.0);
 
         let upd = self.update_available();
+        let is_installing = self.installing.load(Ordering::Acquire);
         card().fill(pal.card).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(RichText::new("2  Install Infinite").size(16.0).color(pal.text));
+            ui.label(RichText::new("2  Install runtime").size(16.0).color(pal.text));
             let ver = self.config.installed_version();
             ui.label(
                 RichText::new(match (&ver, &upd) {
@@ -429,12 +437,16 @@ impl LauncherApp {
             );
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                let label = match (&ver, &upd) {
-                    (None, _) => "Install",
-                    (Some(_), Some(_)) => "Update",
-                    (Some(_), None) => "Reinstall",
+                let label = if is_installing {
+                    "Installing..."
+                } else {
+                    match (&ver, &upd) {
+                        (None, _) => "Install",
+                        (Some(_), Some(_)) => "Update",
+                        (Some(_), None) => "Reinstall",
+                    }
                 };
-                if pill(ui, label, true, pal).clicked() {
+                if ui.add_enabled(!is_installing, egui::Button::new(RichText::new(label).size(14.0).color(pal.primary_text)).fill(pal.primary_fill).corner_radius(CornerRadius::same(20)).min_size(Vec2::new(0.0, 38.0))).clicked() {
                     self.start_install();
                 }
                 if pill(ui, "Open folder", false, pal).clicked() {
@@ -570,23 +582,26 @@ impl LauncherApp {
             });
         });
         ui.add_space(6.0);
+        let filtered: Vec<&LogEntry> = self
+            .logs
+            .iter()
+            .filter(|e| self.log_filter.is_none_or(|f| e.kind == f))
+            .collect();
         Frame::new().fill(pal.card).corner_radius(CornerRadius::same(18)).inner_margin(Margin::same(14)).show(ui, |ui| {
-            ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
-                for e in &self.logs {
-                    if let Some(f) = self.log_filter
-                        && e.kind != f
-                    {
-                        continue;
+            ScrollArea::vertical()
+                .stick_to_bottom(true)
+                .auto_shrink([false, false])
+                .show_rows(ui, 16.0, filtered.len(), |ui, range| {
+                    for e in &filtered[range] {
+                        let c = match e.kind {
+                            LogKind::Info => pal.text,
+                            LogKind::Setup => pal.accent_a,
+                            LogKind::Game => pal.success,
+                            LogKind::Error => pal.danger,
+                        };
+                        ui.label(RichText::new(format!("[{}] {}", e.timestamp, e.message)).monospace().size(12.0).color(c));
                     }
-                    let c = match e.kind {
-                        LogKind::Info => pal.text,
-                        LogKind::Setup => pal.accent_a,
-                        LogKind::Game => pal.success,
-                        LogKind::Error => pal.danger,
-                    };
-                    ui.label(RichText::new(format!("[{}] {}", e.timestamp, e.message)).monospace().size(12.0).color(c));
-                }
-            });
+                });
         });
     }
 
@@ -654,7 +669,7 @@ impl LauncherApp {
                     ui.end_row();
                 });
                 ui.add_space(4.0);
-                changed |= ui.checkbox(&mut self.config.auto_update, "Auto update Infinite when the launcher opens").changed();
+                changed |= ui.checkbox(&mut self.config.auto_update, "Auto update runtime when the launcher opens").changed();
                 ui.add_space(6.0);
                 let cache_mb = backend::dir_size_mb(&self.config.install_dir.join("cache"));
                 ui.horizontal(|ui| {
@@ -709,10 +724,11 @@ impl LauncherApp {
 
 impl eframe::App for LauncherApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        while let Ok(e) = self.log_rx.try_recv() {
-            self.logs.push(e);
+        for _ in 0..512 {
+            let Ok(e) = self.log_rx.try_recv() else { break };
+            self.logs.push_back(e);
             if self.logs.len() > 3000 {
-                self.logs.drain(0..300);
+                self.logs.pop_front();
             }
         }
         let was_running = self.is_running();

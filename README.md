@@ -1,23 +1,20 @@
 # Infinite Launcher
 
-A fast, single-purpose launcher for the **Infinite** D3D12 layer, written in Rust for **Linux** and **Windows**. Pick your game folder, install Infinite, press Play.
+A fast, focused compatibility launcher written in Rust for **Linux** and **Windows**. Pick your game folder, install the runtime, and press Play.
 
-> Use it only with a game you legally own, unpacked on your own PC. The launcher ships no game files, keys or SDKs.
+> Use it only with a game you legally own, unpacked on your own PC. The launcher ships no game files, keys, or proprietary SDKs.
 
 ![Play](docs/images/play.png)
 
 ## Features
 
-- **One-click install and update** of Infinite from its GitHub releases, with a version check and an optional **auto update** when the launcher opens.
-- **Play / Stop** with Profile X or Profile S, play time, launch count and last-played tracking.
-- **Graphics page:** frame-rate target (30 / 40 / 60), output size, owned add-ons, streaming budget, intro video. Saved to `options.ini` and applied at every launch.
-- **Controls page:** mouse and keyboard on or off, with an in-app editor for `bindings.ini`.
-- **Setup checklist:** game folder detection, install state, update state, Wine/Proton detection, optional DLSS / FSR / Streamline library status.
-- **Release notes** and a **launcher update notice** on the home page.
-- **Live log** with filters, plus a `play.log` file for every run.
-- **Linux done for you:** Wine / Proton Experimental detection, `WINEPREFIX`, VKD3D-Proton settings, `Z:\` paths, shader caches, Reflex off under Wine.
-- **Maintenance:** clear the shader cache, open the game log and data folders.
-- **Themes:** dark and light, six accent presets, adjustable glow.
+- **One-click install & update:** Downloads the newest release archive, unpacks it cleanly (guarded against concurrent installs), checks for updates on startup, and supports optional auto-update.
+- **Play / Stop & profiles:** Launch with Profile X or Profile S, with play time, launch counter, and last-played tracking.
+- **Graphics (`options.ini`):** Frame-rate cap (30 / 40 / 60), output resolution, owned add-ons, streaming memory budget, and intro video toggle.
+- **Controls (`bindings.ini`):** Enable/disable mouse & keyboard mapping and edit `bindings.ini` directly in the app.
+- **Setup checklist & release notes:** Verifies the game folder, runtime install state, update status, and Wine/Proton availability, and shows release notes on the home page.
+- **Virtualized live logs:** Smooth, crash-free log viewer under heavy compile/shader load, plus `play.log` written per session.
+- **Maintenance & themes:** One-click shader cache cleanup, log/data folder shortcuts, Dark/Light mode, six accent presets, and adjustable glow.
 
 | Setup | Graphics |
 |---|---|
@@ -27,30 +24,51 @@ A fast, single-purpose launcher for the **Infinite** D3D12 layer, written in Rus
 |---|---|
 | ![Controls](docs/images/controls.png) | ![Settings](docs/images/settings.png) |
 
-## Install
+---
+
+## Wine & Proton Compatibility (Linux)
+
+On Linux, the launcher runs the Windows D3D12 compatibility layer seamlessly through **Wine** or **Proton** with zero manual scripts required:
+
+- **Automatic Wine / Proton Detection:** Automatically checks for Steam's **Proton Experimental** (`~/.local/share/Steam/steamapps/common/Proton - Experimental/files/bin/wine`) and falls back to `wine` on `PATH` (or any custom binary path you set in **Settings**).
+- **Isolated Prefix & DLL Overrides:** Automatically configures an isolated `WINEPREFIX`, enables `WINEFSYNC=1` / `WINEESYNC=1`, sets `DXVK_ENABLE_NVAPI=1`, and applies `WINEDLLOVERRIDES="dxgi,d3d12,d3d12core,nvapi64,_nvngx,nvngx=n,b"` so VKD3D-Proton and the translation layer's hooks load cleanly without interfering with other apps.
+- **VKD3D-Proton & Persistent Shader Caches:** Sets `VKD3D_CONFIG=dxr,dxr11` (customizable in Settings), disables conflicting Vulkan extensions (`VK_EXT_descriptor_buffer,VK_EXT_device_generated_commands`), and persists both NVIDIA GL (`__GL_SHADER_DISK_CACHE_PATH`) and VKD3D (`VKD3D_SHADER_CACHE_PATH`) caches inside the install folder's `cache/` directory.
+- **Low-Latency Reflex Gating:** Disables NVIDIA Reflex under Wine (`LARP_REFLEX=off`) by default to avoid `vkLatencySleepNV` Vulkan synchronization stalls (~45ms latency), while leaving native Windows D3D12 Reflex behavior intact.
+- **Automatic `Z:\` Path Translation:** Converts Linux host paths (game folder, cache, data, DLSS/FSR paths, and `bindings.ini`) to Windows `Z:\...` paths automatically on launch.
+
+### Linux Requirements
+- **Wine** or **Steam Proton Experimental**
+- A **Vulkan**-capable GPU driver (`nvidia`, `mesa-vulkan-drivers` / `vulkan-radeon`)
+- Wayland or X11 display server
+
+---
+
+## Install (Prebuilt Binaries)
 
 Download from the [latest release](https://github.com/SavageRekt/infinite-launcher/releases/latest):
 
-- **Windows:** `infinite-launcher-win64.exe`, run it.
-- **Linux:** `infinite-launcher-linux-x64.tar.gz`
+- **Windows:** Download `infinite-launcher-win64.exe` and run it.
+- **Linux:** Download `infinite-launcher-linux-x64.tar.gz`:
   ```bash
   tar -xzf infinite-launcher-linux-x64.tar.gz
+  chmod +x infinite-launcher
   ./infinite-launcher
   ```
-  Needs Wine or Proton (Proton Experimental is detected automatically), a Vulkan driver, and Wayland or X11.
 
-## First run
+## First Run
 
-1. **Setup > Game folder:** choose your unpacked game folder.
-2. **Setup > Install:** downloads the newest Infinite.
-3. Optional: drop the DLSS, FSR or Streamline libraries into their folders under `bin` (the Open bin folder button takes you there).
-4. **Play**. In game, F9 shows the performance panel and F10 the settings menu.
+1. **Setup > Game folder:** Select the folder containing your unpacked game files.
+2. **Setup > Install:** Downloads and unpacks the latest runtime release.
+3. *(Optional)* Place DLSS, FSR, or Streamline DLLs into their folders under `bin/` (**Open bin folder** opens it directly).
+4. **Play:** Press **Play**. In-game, press **F9** for the performance overlay and **F10** for the in-game settings menu.
 
-## Build from source
+## Build from Source
 
-Requires Rust 1.85 or newer.
+Requires Rust 1.85+.
 
-**Linux** (Arch: `sudo pacman -S --needed base-devel libxkbcommon wayland mesa`; Debian/Ubuntu: `sudo apt install build-essential libxkbcommon-dev libwayland-dev libgl1-mesa-dev libgtk-3-dev`)
+**Linux**
+- Arch / CachyOS / Omarchy: `sudo pacman -S --needed base-devel libxkbcommon wayland mesa`
+- Debian / Ubuntu: `sudo apt install build-essential libxkbcommon-dev libwayland-dev libgl1-mesa-dev libgtk-3-dev`
 ```bash
 git clone https://github.com/SavageRekt/infinite-launcher.git
 cd infinite-launcher
@@ -58,7 +76,7 @@ cargo build --release
 ./target/release/infinite-launcher
 ```
 
-**Windows** (Rust via [rustup](https://rustup.rs) and the Visual Studio C++ Build Tools)
+**Windows** (Rust via [rustup](https://rustup.rs) + Visual Studio C++ Build Tools)
 ```powershell
 git clone https://github.com/SavageRekt/infinite-launcher.git
 cd infinite-launcher
@@ -66,12 +84,13 @@ cargo build --release
 .\target\release\infinite-launcher.exe
 ```
 
-**Windows build from Linux:** `cargo install cargo-xwin && cargo xwin build --release --target x86_64-pc-windows-msvc`
-
-## Files
-
-Settings live in your OS config folder (`config.json`). Infinite, its cache, saves and logs live in the install folder (Settings shows it).
+**Cross-compile Windows `.exe` from Linux:**
+```bash
+cargo install cargo-xwin
+rustup target add x86_64-pc-windows-msvc
+cargo xwin build --release --target x86_64-pc-windows-msvc
+```
 
 ## License
 
-GPL-3.0-or-later.
+GPL-3.0-or-later. See [LICENSE](LICENSE).

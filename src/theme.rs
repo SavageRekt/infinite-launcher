@@ -157,7 +157,7 @@ impl Palette {
         let mut v = if dark { Visuals::dark() } else { Visuals::light() };
         v.panel_fill = self.panel;
         v.window_fill = self.panel;
-        v.extreme_bg_color = self.card;
+        v.extreme_bg_color = self.panel;
         v.faint_bg_color = self.card;
         v.widgets.noninteractive.bg_fill = self.card;
         v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, self.text);

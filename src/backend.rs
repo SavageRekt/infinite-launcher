@@ -1,6 +1,7 @@
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -133,6 +134,9 @@ fn extract(zip_path: &Path, dest: &Path) -> Result<(), String> {
             if let Some(p) = out.parent() {
                 let _ = std::fs::create_dir_all(p);
             }
+            if out.exists() {
+                let _ = std::fs::remove_file(&out);
+            }
             let mut f = std::fs::File::create(&out).map_err(|e| e.to_string())?;
             std::io::copy(&mut entry, &mut f).map_err(|e| e.to_string())?;
         }
@@ -144,9 +148,20 @@ pub fn default_bindings() -> &'static str {
     include_str!("../assets/bindings.ini")
 }
 
-/// Downloads the newest Infinite release into the install folder.
-pub fn install_latest(cfg: AppConfig, tx: Sender<LogEntry>) {
-    push_log(&tx, LogKind::Setup, "Looking up the latest Infinite release...");
+/// Downloads the newest release into the install folder.
+pub fn install_latest(cfg: AppConfig, tx: Sender<LogEntry>, busy: Arc<AtomicBool>) {
+    if busy.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    struct Guard(Arc<AtomicBool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let _guard = Guard(busy);
+
+    push_log(&tx, LogKind::Setup, "Looking up the latest release...");
     let releases = match fetch_releases(&cfg.release_repo) {
         Ok(r) => r,
         Err(e) => return push_log(&tx, LogKind::Error, e),
@@ -169,7 +184,7 @@ pub fn install_latest(cfg: AppConfig, tx: Sender<LogEntry>) {
         let _ = std::fs::write(&bindings, default_bindings());
     }
     write_options(&cfg);
-    push_log(&tx, LogKind::Info, format!("Infinite {} is installed.", rel.tag_name));
+    push_log(&tx, LogKind::Info, format!("Installed release {}.", rel.tag_name));
 }
 
 /// Newest release of a repo: tag and notes.
@@ -282,7 +297,7 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig) {
 pub fn launch_game(cfg: AppConfig, running: RunningChild, tx: Sender<LogEntry>) {
     let exe = cfg.larp_exe();
     if !exe.exists() {
-        return push_log(&tx, LogKind::Error, "Infinite is not installed yet.");
+        return push_log(&tx, LogKind::Error, "Compatibility layer is not installed yet.");
     }
     if !cfg.game_found() {
         return push_log(&tx, LogKind::Error, "No game executable found in the selected game folder; set it in Setup.");
