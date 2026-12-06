@@ -169,43 +169,106 @@ pub fn upscaler_version(cfg: &AppConfig, kind: UpscalerKind) -> Option<String> {
     )
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+fn http_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(15))
+        .timeout_read(std::time::Duration::from_secs(45))
+        .build()
 }
 
-fn download_upscaler_file(url: &str, dest: &Path, expected_sha256: Option<&str>, expect_pe: bool, tx: &Sender<LogEntry>) -> Result<(), String> {
+fn stream_download(
+    url: &str,
+    dest: &Path,
+    token: Option<&str>,
+    octet_stream: bool,
+    expected_sha256: Option<&str>,
+    expect_pe: bool,
+    tx: &Sender<LogEntry>,
+) -> Result<(), String> {
+    use std::io::Write;
     if let Some(p) = dest.parent() {
         let _ = std::fs::create_dir_all(p);
     }
     let part = dest.with_extension("part");
-    push_log(tx, LogKind::Setup, format!("Downloading {}...", dest.file_name().unwrap_or_default().to_string_lossy()));
-    let resp = ureq::get(url)
-        .set("User-Agent", "InfiniteLauncher/0.2")
-        .call()
-        .map_err(|e| format!("Download failed: {e}"))?;
-    let mut bytes = Vec::new();
-    resp.into_reader().read_to_end(&mut bytes).map_err(|e| format!("Read failed: {e}"))?;
-    if bytes.is_empty() {
-        return Err(format!("Empty response for {}", dest.display()));
+    let fname = dest.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    push_log(tx, LogKind::Setup, format!("Downloading {fname}..."));
+
+    let mut req = http_agent().get(url).set("User-Agent", "InfiniteLauncher/0.2");
+    if octet_stream {
+        req = req.set("Accept", "application/octet-stream");
     }
-    if expect_pe && !bytes.starts_with(b"MZ") {
-        return Err(format!("Downloaded {} is not a valid Windows DLL", dest.display()));
+    if let Some(tok) = token {
+        req = req.set("Authorization", &format!("Bearer {tok}"));
     }
-    if let Some(sha) = expected_sha256 {
-        let got = sha256_hex(&bytes);
-        if !got.eq_ignore_ascii_case(sha) {
-            let _ = std::fs::remove_file(&part);
-            return Err(format!("SHA-256 mismatch for {}: expected {sha}, got {got}", dest.display()));
+    let resp = req.call().map_err(|e| format!("Download failed: {e}"))?;
+    let total: Option<u64> = resp.header("Content-Length").and_then(|s| s.parse().ok());
+    let mut reader = resp.into_reader();
+    let mut out = std::fs::File::create(&part).map_err(|e| format!("Write failed: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut downloaded: u64 = 0;
+    let mut next_log: u64 = 16 * 1024 * 1024;
+    let mut header = [0u8; 2];
+    let mut header_len = 0usize;
+
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| format!("Read failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if header_len < 2 {
+            let take = (2 - header_len).min(n);
+            header[header_len..header_len + take].copy_from_slice(&buf[..take]);
+            header_len += take;
+        }
+        out.write_all(&buf[..n]).map_err(|e| format!("Write failed: {e}"))?;
+        hasher.update(&buf[..n]);
+        downloaded += n as u64;
+        if downloaded >= next_log {
+            next_log += 16 * 1024 * 1024;
+            let msg = match total {
+                Some(t) if t > 0 => format!(
+                    "Downloading {fname}: {:.1} / {:.1} MB ({}%)",
+                    downloaded as f64 / 1_048_576.0,
+                    t as f64 / 1_048_576.0,
+                    (downloaded * 100 / t).min(100)
+                ),
+                _ => format!("Downloading {fname}: {:.1} MB", downloaded as f64 / 1_048_576.0),
+            };
+            push_log(tx, LogKind::Setup, msg);
         }
     }
-    std::fs::write(&part, &bytes).map_err(|e| format!("Write failed: {e}"))?;
+    drop(out);
+
+    if downloaded == 0 {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("Empty response for {}", dest.display()));
+    }
+    if expect_pe && (header_len < 2 || &header != b"MZ") {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("Downloaded {} is not a valid Windows DLL", dest.display()));
+    }
+    let got: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    if let Some(sha) = expected_sha256 {
+        if !got.eq_ignore_ascii_case(sha) {
+            let _ = std::fs::remove_file(&part);
+            push_log(tx, LogKind::Error, format!("SHA-256 check failed for {fname}: expected {sha}, got {got}"));
+            return Err(format!("SHA-256 mismatch for {}: expected {sha}, got {got}", dest.display()));
+        }
+        push_log(tx, LogKind::Info, format!("SHA-256 verified ({fname}): {got}"));
+    } else {
+        push_log(tx, LogKind::Info, format!("SHA-256 ({fname}): {got}"));
+    }
     if dest.exists() {
         let _ = std::fs::remove_file(dest);
     }
     std::fs::rename(&part, dest).map_err(|e| format!("Rename failed: {e}"))?;
-    push_log(tx, LogKind::Info, format!("Saved {} ({:.1} MB)", dest.file_name().unwrap_or_default().to_string_lossy(), bytes.len() as f64 / 1_048_576.0));
+    push_log(tx, LogKind::Info, format!("Saved {fname} ({:.1} MB)", downloaded as f64 / 1_048_576.0));
     Ok(())
+}
+
+fn download_upscaler_file(url: &str, dest: &Path, expected_sha256: Option<&str>, expect_pe: bool, tx: &Sender<LogEntry>) -> Result<(), String> {
+    stream_download(url, dest, None, false, expected_sha256, expect_pe, tx)
 }
 
 fn install_one_upscaler(cfg: &AppConfig, kind: UpscalerKind, tx: &Sender<LogEntry>) -> Result<String, String> {
@@ -226,7 +289,7 @@ fn install_one_upscaler(cfg: &AppConfig, kind: UpscalerKind, tx: &Sender<LogEntr
             let base = format!("https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/raw/{tag}/Kits/FidelityFX/signedbin");
             let entries = [
                 ("amd_fidelityfx_loader_dx12.dll", "e2191d3c0828be45eb8affd4e3ec0378f2293adc345b772a7170edcf3b021ecb"),
-                ("amd_fidelityfx_upscaler_dx12.dll", "aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc543b4ccace"),
+                ("amd_fidelityfx_upscaler_dx12.dll", "aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace"),
                 ("amd_fidelityfx_framegeneration_dx12.dll", "e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6"),
             ];
             for (name, sha) in entries {
@@ -325,23 +388,7 @@ pub fn fetch_releases(repo: &str, token: Option<&str>) -> Result<Vec<ReleaseInfo
 }
 
 fn download(url: &str, dest: &Path, token: Option<&str>, octet_stream: bool, tx: &Sender<LogEntry>) -> Result<(), String> {
-    if let Some(p) = dest.parent() {
-        let _ = std::fs::create_dir_all(p);
-    }
-    push_log(tx, LogKind::Setup, format!("Downloading {url}"));
-    let mut req = ureq::get(url).set("User-Agent", "InfiniteLauncher/0.2");
-    if octet_stream {
-        req = req.set("Accept", "application/octet-stream");
-    }
-    if let Some(tok) = token {
-        req = req.set("Authorization", &format!("Bearer {tok}"));
-    }
-    let resp = req.call().map_err(|e| format!("Download failed: {e}"))?;
-    let mut bytes = Vec::new();
-    resp.into_reader().read_to_end(&mut bytes).map_err(|e| format!("Read failed: {e}"))?;
-    std::fs::write(dest, &bytes).map_err(|e| format!("Write failed: {e}"))?;
-    push_log(tx, LogKind::Setup, format!("Saved {:.1} MB", bytes.len() as f64 / 1_048_576.0));
-    Ok(())
+    stream_download(url, dest, token, octet_stream, None, false, tx)
 }
 
 fn extract(zip_path: &Path, dest: &Path) -> Result<(), String> {
