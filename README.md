@@ -4,7 +4,8 @@ A fast, focused compatibility launcher written in Rust for **Linux** and **Windo
 
 > Use it only with a game you legally own, unpacked on your own PC. The launcher ships no game files, keys, or proprietary SDKs.
 
-![Play](docs/images/play.png)
+![Play (Linux)](docs/images/play.png)
+*Captured on Linux (Wayland) — Play view with live checklist and release notes.*
 
 ## Features
 
@@ -15,6 +16,8 @@ A fast, focused compatibility launcher written in Rust for **Linux** and **Windo
 - **Setup checklist & release notes:** Verifies the game folder, runtime install state, update status, and Wine/Proton availability, and shows release notes on the home page.
 - **Virtualized live logs:** Smooth, crash-free log viewer under heavy compile/shader load, plus `play.log` written per session.
 - **Maintenance & themes:** One-click shader cache cleanup, log/data folder shortcuts, Dark/Light mode, and six subtle accent presets.
+
+## Screenshots (Linux)
 
 | Setup | Graphics |
 |---|---|
@@ -31,7 +34,7 @@ A fast, focused compatibility launcher written in Rust for **Linux** and **Windo
 On Linux, the launcher runs the Windows D3D12 compatibility layer seamlessly through **Wine** or **Proton** with zero manual scripts required:
 
 - **Automatic Wine / Proton Detection:** Automatically checks for Steam's **Proton Experimental** (`~/.local/share/Steam/steamapps/common/Proton - Experimental/files/bin/wine`) and falls back to `wine` on `PATH` (or any custom binary path you set in **Settings**).
-- **Isolated Prefix & DLL Overrides:** Automatically configures an isolated `WINEPREFIX`, enables `WINEFSYNC=1` / `WINEESYNC=1`, sets `DXVK_ENABLE_NVAPI=1`, and applies `WINEDLLOVERRIDES="dxgi,d3d12,d3d12core,nvapi64,_nvngx,nvngx=n,b"` so VKD3D-Proton and the translation layer's hooks load cleanly without interfering with other apps.
+- **Isolated Prefix & Automatic Proton DLL Sync:** Initializes an isolated `WINEPREFIX` (`wineboot -u`), automatically syncs Proton's `lib/vkd3d`, `dxvk`, `vkd3d-proton`, and `nvapi` DLLs into `system32` / `syswow64` and `WINEDLLPATH`, enables `WINEFSYNC=1` / `WINEESYNC=1`, sets `DXVK_ENABLE_NVAPI=1`, and applies `WINEDLLOVERRIDES="dxgi,d3d12,d3d12core,nvapi64,_nvngx,nvngx=n,b"`.
 - **VKD3D-Proton & Persistent Shader Caches:** Sets `VKD3D_CONFIG=dxr,dxr11` (customizable in Settings), disables conflicting Vulkan extensions (`VK_EXT_descriptor_buffer,VK_EXT_device_generated_commands`), and persists both NVIDIA GL (`__GL_SHADER_DISK_CACHE_PATH`) and VKD3D (`VKD3D_SHADER_CACHE_PATH`) caches inside the install folder's `cache/` directory.
 - **Low-Latency Reflex Gating:** Disables NVIDIA Reflex under Wine (`LARP_REFLEX=off`) by default to avoid `vkLatencySleepNV` Vulkan synchronization stalls (~45ms latency), while leaving native Windows D3D12 Reflex behavior intact.
 - **Automatic `Z:\` Path Translation:** Converts Linux host paths (game folder, cache, data, DLSS/FSR paths, and `bindings.ini`) to Windows `Z:\...` paths automatically on launch.
