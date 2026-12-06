@@ -1,0 +1,23 @@
+[package]
+name = "infinite-launcher"
+version = "0.2.0"
+edition = "2024"
+description = "Infinite Launcher: the one-stop launcher for the Infinite D3D12 layer on Linux and Windows"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+egui = "0.31.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+ureq = { version = "2.12", features = ["json"] }
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+rfd = "0.15"
+directories = "6.0"
+open = "5.3"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "symbols"
