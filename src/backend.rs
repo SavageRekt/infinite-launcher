@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use chrono::Local;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::config::{AppConfig, Profile, default_data_dir};
 
@@ -87,15 +88,159 @@ pub fn to_wine_path(path: &Path) -> String {
     if s.starts_with("Z:") { s } else { format!("Z:{s}") }
 }
 
-/// Components the game uses when present: (label, folder under bin, file).
-pub const COMPONENTS: [(&str, &str, &str); 3] = [
-    ("DLSS", "dlss", "nvngx_dlss.dll"),
-    ("FSR", "fsr", "amd_fidelityfx_upscaler_dx12.dll"),
-    ("Streamline", "streamline", "sl.interposer.dll"),
-];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpscalerKind {
+    Dlss,
+    Fsr,
+    Streamline,
+}
 
-pub fn component_present(cfg: &AppConfig, folder: &str, file: &str) -> bool {
-    cfg.install_dir.join("bin").join(folder).join(file).exists()
+impl UpscalerKind {
+    pub const ALL: [Self; 3] = [Self::Dlss, Self::Fsr, Self::Streamline];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dlss => "NVIDIA DLSS 310.9.16 (~59 MB)",
+            Self::Fsr => "AMD FSR 2.4.0 (~84 MB)",
+            Self::Streamline => "NVIDIA Streamline 2.14.16 (276 MB -> 10 MB)",
+        }
+    }
+
+    pub fn folder(self) -> &'static str {
+        match self {
+            Self::Dlss => "dlss",
+            Self::Fsr => "fsr",
+            Self::Streamline => "streamline",
+        }
+    }
+
+    pub fn files(self) -> &'static [&'static str] {
+        match self {
+            Self::Dlss => &["nvngx_dlss.dll"],
+            Self::Fsr => &[
+                "amd_fidelityfx_loader_dx12.dll",
+                "amd_fidelityfx_upscaler_dx12.dll",
+                "amd_fidelityfx_framegeneration_dx12.dll",
+            ],
+            Self::Streamline => &[
+                "sl.interposer.dll",
+                "sl.common.dll",
+                "sl.dlss_g.dll",
+                "sl.reflex.dll",
+                "sl.pcl.dll",
+                "nvngx_dlssg.dll",
+            ],
+        }
+    }
+}
+
+pub fn upscaler_present(cfg: &AppConfig, kind: UpscalerKind) -> bool {
+    let dir = cfg.install_dir.join("bin").join(kind.folder());
+    kind.files().iter().all(|f| dir.join(f).exists())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn download_verified(url: &str, dest: &Path, expected_sha256: &str, tx: &Sender<LogEntry>) -> Result<(), String> {
+    if let Some(p) = dest.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    let part = dest.with_extension("part");
+    push_log(tx, LogKind::Setup, format!("Downloading {}...", dest.file_name().unwrap_or_default().to_string_lossy()));
+    let resp = ureq::get(url)
+        .set("User-Agent", "InfiniteLauncher/0.2")
+        .call()
+        .map_err(|e| format!("Download failed: {e}"))?;
+    let mut bytes = Vec::new();
+    resp.into_reader().read_to_end(&mut bytes).map_err(|e| format!("Read failed: {e}"))?;
+    let got = sha256_hex(&bytes);
+    if !got.eq_ignore_ascii_case(expected_sha256) {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("SHA-256 mismatch for {}: expected {expected_sha256}, got {got}", dest.display()));
+    }
+    std::fs::write(&part, &bytes).map_err(|e| format!("Write failed: {e}"))?;
+    if dest.exists() {
+        let _ = std::fs::remove_file(dest);
+    }
+    std::fs::rename(&part, dest).map_err(|e| format!("Rename failed: {e}"))?;
+    push_log(tx, LogKind::Info, format!("Verified & saved {} ({:.1} MB)", dest.file_name().unwrap_or_default().to_string_lossy(), bytes.len() as f64 / 1_048_576.0));
+    Ok(())
+}
+
+fn install_one_upscaler(cfg: &AppConfig, kind: UpscalerKind, tx: &Sender<LogEntry>) -> Result<(), String> {
+    let dir = cfg.install_dir.join("bin").join(kind.folder());
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    match kind {
+        UpscalerKind::Dlss => {
+            let url = "https://github.com/NVIDIA/DLSS/raw/9981c6350dc58c0ce21f024fd65e31e851c31689/lib/Windows_x86_64/rel/nvngx_dlss.dll";
+            let sha = "d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e";
+            let dest = dir.join("nvngx_dlss.dll");
+            if !dest.exists() {
+                download_verified(url, &dest, sha, tx)?;
+            }
+        }
+        UpscalerKind::Fsr => {
+            let base = "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/raw/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX/signedbin";
+            let entries = [
+                ("amd_fidelityfx_loader_dx12.dll", "e2191d3c0828be45eb8affd4e3ec0378f2293adc345b772a7170edcf3b021ecb"),
+                ("amd_fidelityfx_upscaler_dx12.dll", "aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc543b4ccace"),
+                ("amd_fidelityfx_framegeneration_dx12.dll", "e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6"),
+            ];
+            for (name, sha) in entries {
+                let dest = dir.join(name);
+                if !dest.exists() {
+                    download_verified(&format!("{base}/{name}"), &dest, sha, tx)?;
+                }
+            }
+        }
+        UpscalerKind::Streamline => {
+            let url = "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip";
+            let sha = "32041e51db0cab709a271b72a352281b690c2abbd669a827809401a5dd23956b";
+            let archive_path = dir.join("streamline-sdk.zip");
+            download_verified(url, &archive_path, sha, tx)?;
+            let file = std::fs::File::open(&archive_path).map_err(|e| e.to_string())?;
+            let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+            for name in kind.files() {
+                let dest = dir.join(name);
+                if dest.exists() {
+                    let _ = std::fs::remove_file(&dest);
+                }
+                let entry_name = format!("bin/x64/{name}");
+                let mut entry = archive.by_name(&entry_name).map_err(|e| format!("Archive missing {entry_name}: {e}"))?;
+                let mut out = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
+                std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+            }
+            let _ = std::fs::remove_file(&archive_path);
+            push_log(tx, LogKind::Info, format!("Extracted Streamline DLLs into {}", dir.display()));
+        }
+    }
+    Ok(())
+}
+
+pub fn download_upscalers(cfg: AppConfig, kinds: Vec<UpscalerKind>, tx: Sender<LogEntry>, busy: Arc<AtomicBool>) {
+    if busy.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    struct Guard(Arc<AtomicBool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let _guard = Guard(busy);
+
+    for kind in kinds {
+        if upscaler_present(&cfg, kind) {
+            continue;
+        }
+        push_log(&tx, LogKind::Setup, format!("Installing {}...", kind.label()));
+        if let Err(e) = install_one_upscaler(&cfg, kind, &tx) {
+            push_log(&tx, LogKind::Error, format!("{} failed: {e}", kind.label()));
+        }
+    }
 }
 
 pub fn resolve_token(cfg_token: &str) -> Option<String> {
@@ -341,6 +486,7 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig) {
     let bin = root.join("bin");
     cmd.env("LARP_DLSS_PATH", to_wine_path(&bin.join("dlss")));
     cmd.env("LARP_FSR_PATH", to_wine_path(&bin.join("fsr")));
+    cmd.env("LARP_STREAMLINE_DIR", to_wine_path(&bin.join("streamline")));
     let owned = cfg.licenses.owned_ids();
     if !owned.is_empty() {
         cmd.env("LARP_OWNED", owned.join(","));

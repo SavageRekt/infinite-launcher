@@ -59,7 +59,7 @@ Download from the [latest release](https://github.com/SavageRekt/infinite-launch
 
 1. **Setup > Game folder:** Select the folder containing your unpacked game files.
 2. **Setup > Install:** Downloads and unpacks the latest runtime release.
-3. *(Optional)* Place DLSS, FSR, or Streamline DLLs into their folders under `bin/` (**Open bin folder** opens it directly).
+3. *(Optional)* Download **NVIDIA DLSS**, **AMD FSR**, and **NVIDIA Streamline** directly inside **Setup > 3 Upscaler libraries** (automatically SHA-256 verified and placed into `bin/dlss`, `bin/fsr`, and `bin/streamline`).
 4. **Play:** Press **Play**. In-game, press **F9** for the performance overlay and **F10** for the in-game settings menu.
 
 ## Build from Source

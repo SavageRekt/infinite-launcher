@@ -468,13 +468,42 @@ impl LauncherApp {
         card().fill(pal.card).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.label(RichText::new("3  Upscaler libraries (optional)").size(16.0).color(pal.text));
-            ui.label(RichText::new("DLSS, Streamline and FSR belong to NVIDIA and AMD. Put each set in its folder under bin; the game runs without them.").size(13.0).color(pal.muted));
+            ui.label(RichText::new("Fetches official NVIDIA DLSS, Streamline, and AMD FSR DLLs (SHA-256 verified) directly into bin/.").size(13.0).color(pal.muted));
+            ui.add_space(8.0);
+            let mut missing = Vec::new();
+            for kind in backend::UpscalerKind::ALL {
+                let ok = backend::upscaler_present(&self.config, kind);
+                if !ok {
+                    missing.push(kind);
+                }
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 5.0, if ok { pal.success } else { pal.muted });
+                    ui.label(RichText::new(kind.label()).size(13.5).color(pal.text));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ok {
+                            ui.label(RichText::new("Installed").size(12.5).color(pal.success));
+                        } else if ui.add_enabled(!is_installing, egui::Button::new("Download").corner_radius(CornerRadius::same(16))).clicked() {
+                            let cfg = self.config.clone();
+                            let tx = self.log_tx.clone();
+                            let busy = self.installing.clone();
+                            std::thread::spawn(move || backend::download_upscalers(cfg, vec![kind], tx, busy));
+                            self.tab = Tab::Logs;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+            }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                for (name, folder, file) in backend::COMPONENTS {
-                    let ok = backend::component_present(&self.config, folder, file);
-                    ui.label(RichText::new(format!("{name}: {}", if ok { "found" } else { "missing" })).size(13.5).color(if ok { pal.success } else { pal.muted }));
-                    ui.add_space(12.0);
+                if !missing.is_empty()
+                    && ui.add_enabled(!is_installing, egui::Button::new(RichText::new("Download all missing").size(14.0).color(pal.primary_text)).fill(pal.primary_fill).corner_radius(CornerRadius::same(20)).min_size(Vec2::new(0.0, 36.0))).clicked()
+                {
+                    let cfg = self.config.clone();
+                    let tx = self.log_tx.clone();
+                    let busy = self.installing.clone();
+                    std::thread::spawn(move || backend::download_upscalers(cfg, missing, tx, busy));
+                    self.tab = Tab::Logs;
                 }
                 if pill(ui, "Open bin folder", false, pal).clicked() {
                     let bin = self.config.install_dir.join("bin");
