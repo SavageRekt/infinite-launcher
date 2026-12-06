@@ -468,6 +468,7 @@ pub fn install_latest(cfg: AppConfig, tx: Sender<LogEntry>, busy: Arc<AtomicBool
         let _ = std::fs::write(&bindings, default_bindings());
     }
     write_options(&cfg);
+    prepare_wine_prefix(&cfg, &tx);
     push_log(&tx, LogKind::Info, format!("Installed release {}.", rel.tag_name));
 }
 
@@ -494,6 +495,7 @@ pub fn install_from_zip(cfg: AppConfig, zip_path: PathBuf, tx: Sender<LogEntry>,
         let _ = std::fs::write(&bindings, default_bindings());
     }
     write_options(&cfg);
+    prepare_wine_prefix(&cfg, &tx);
     push_log(&tx, LogKind::Info, "Installed from local .zip.");
 }
 
@@ -601,6 +603,110 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig) {
         if cfg.linux.disable_reflex {
             cmd.env("LARP_REFLEX", "off");
         }
+        if let Some(files) = proton_files_dir(&cfg.linux.wine_binary) {
+            let dll_dirs = [
+                files.join("lib/wine/vkd3d-proton/x86_64-windows"),
+                files.join("lib/wine/dxvk/x86_64-windows"),
+                files.join("lib/wine/nvapi/x86_64-windows"),
+                files.join("lib/vkd3d/x86_64-windows"),
+            ];
+            let paths: Vec<String> = dll_dirs
+                .iter()
+                .filter(|d| d.exists())
+                .map(|d| d.to_string_lossy().into_owned())
+                .collect();
+            if !paths.is_empty() {
+                let mut joined = paths.join(":");
+                if let Ok(existing) = std::env::var("WINEDLLPATH")
+                    && !existing.is_empty()
+                {
+                    joined.push(':');
+                    joined.push_str(&existing);
+                }
+                cmd.env("WINEDLLPATH", joined);
+            }
+        }
+    }
+}
+
+fn proton_files_dir(wine_binary: &str) -> Option<PathBuf> {
+    let bin = Path::new(wine_binary);
+    // e.g. .../Proton - Experimental/files/bin/wine -> .../files
+    let parent = bin.parent()?.parent()?;
+    if parent.join("lib/wine").exists() {
+        Some(parent.to_path_buf())
+    } else {
+        None
+    }
+}
+
+fn copy_dlls_if_missing(src_dir: &Path, dst_dir: &Path, force_update: bool) -> usize {
+    let Ok(rd) = std::fs::read_dir(src_dir) else { return 0 };
+    let _ = std::fs::create_dir_all(dst_dir);
+    let mut copied = 0usize;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+            && let Some(name) = p.file_name()
+        {
+            let target = dst_dir.join(name);
+            let same_len = target.metadata().ok().map(|m| m.len()) == p.metadata().ok().map(|m| m.len());
+            if !target.exists() || (force_update && !same_len) {
+                if target.exists() {
+                    let _ = std::fs::remove_file(&target);
+                }
+                if std::fs::copy(&p, &target).is_ok() {
+                    copied += 1;
+                }
+            }
+        }
+    }
+    copied
+}
+
+fn prepare_wine_prefix(cfg: &AppConfig, tx: &Sender<LogEntry>) {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let pfx = &cfg.linux.wine_prefix;
+    let sys32 = pfx.join("drive_c/windows/system32");
+    let syswow = pfx.join("drive_c/windows/syswow64");
+
+    if !sys32.exists() {
+        push_log(tx, LogKind::Setup, "Initializing Wine prefix...");
+        let _ = std::fs::create_dir_all(pfx);
+        let status = Command::new(&cfg.linux.wine_binary)
+            .args(["wineboot", "-u"])
+            .env("WINEPREFIX", pfx)
+            .env("WINEDLLOVERRIDES", "mscoree,mshtml=")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if let Err(e) = status {
+            push_log(tx, LogKind::Error, format!("wineboot failed: {e}"));
+        }
+    }
+
+    if let Some(files) = proton_files_dir(&cfg.linux.wine_binary) {
+        let mut total = 0usize;
+        for rel in [
+            "lib/vkd3d/x86_64-windows",
+            "lib/wine/dxvk/x86_64-windows",
+            "lib/wine/vkd3d-proton/x86_64-windows",
+            "lib/wine/nvapi/x86_64-windows",
+        ] {
+            total += copy_dlls_if_missing(&files.join(rel), &sys32, true);
+        }
+        for rel in [
+            "lib/vkd3d/i386-windows",
+            "lib/wine/dxvk/i386-windows",
+            "lib/wine/vkd3d-proton/i386-windows",
+        ] {
+            total += copy_dlls_if_missing(&files.join(rel), &syswow, true);
+        }
+        if total > 0 {
+            push_log(tx, LogKind::Setup, format!("Synced {total} Proton DXVK/VKD3D/NVAPI DLLs into prefix."));
+        }
     }
 }
 
@@ -614,6 +720,7 @@ pub fn launch_game(cfg: AppConfig, running: RunningChild, tx: Sender<LogEntry>) 
         return push_log(&tx, LogKind::Error, "No game executable found in the selected game folder; set it in Setup.");
     }
     write_options(&cfg);
+    prepare_wine_prefix(&cfg, &tx);
 
     let mut args = vec!["run".to_string(), to_wine_path(&cfg.game_exe()), "--execute".to_string()];
     if cfg.profile == Profile::S {
