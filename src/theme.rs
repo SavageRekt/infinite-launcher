@@ -13,10 +13,14 @@ pub enum AccentPreset {
     Amethyst,
     AmberGold,
     NordFrost,
+    Aurora,
+    CyberLime,
+    RoseGold,
+    Oled,
 }
 
 impl AccentPreset {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 14] = [
         Self::SunsetDusk,
         Self::SolarOrchid,
         Self::CyberPlum,
@@ -26,6 +30,10 @@ impl AccentPreset {
         Self::Amethyst,
         Self::AmberGold,
         Self::NordFrost,
+        Self::Aurora,
+        Self::CyberLime,
+        Self::RoseGold,
+        Self::Oled,
         Self::Graphite,
     ];
 
@@ -40,6 +48,10 @@ impl AccentPreset {
             Self::Amethyst => "Amethyst",
             Self::AmberGold => "Amber Gold",
             Self::NordFrost => "Nord Frost",
+            Self::Aurora => "Aurora",
+            Self::CyberLime => "Cyber Lime",
+            Self::RoseGold => "Rose Gold",
+            Self::Oled => "OLED",
             Self::Graphite => "Graphite",
         }
     }
@@ -55,6 +67,10 @@ impl AccentPreset {
             Self::Amethyst => (Color32::from_rgb(168, 85, 247), Color32::from_rgb(236, 72, 153)),
             Self::AmberGold => (Color32::from_rgb(245, 158, 11), Color32::from_rgb(251, 191, 36)),
             Self::NordFrost => (Color32::from_rgb(136, 192, 208), Color32::from_rgb(129, 161, 193)),
+            Self::Aurora => (Color32::from_rgb(52, 211, 153), Color32::from_rgb(167, 139, 250)),
+            Self::CyberLime => (Color32::from_rgb(190, 242, 100), Color32::from_rgb(34, 211, 238)),
+            Self::RoseGold => (Color32::from_rgb(253, 164, 175), Color32::from_rgb(251, 191, 36)),
+            Self::Oled => (Color32::from_rgb(255, 255, 255), Color32::from_rgb(190, 190, 200)),
             Self::Graphite => (Color32::from_rgb(170, 170, 178), Color32::from_rgb(110, 110, 120)),
         }
     }
@@ -88,10 +104,15 @@ impl GradientLevel {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ThemeSettings {
     pub preset: AccentPreset,
     pub dark_mode: bool,
+    /// Pure-black surfaces for OLED panels (dark mode only).
+    pub oled: bool,
     pub gradient_level: GradientLevel,
+    /// Slow drifting accent glow behind the pages.
+    pub ambient: bool,
 }
 
 impl Default for ThemeSettings {
@@ -99,7 +120,9 @@ impl Default for ThemeSettings {
         Self {
             preset: AccentPreset::SunsetDusk,
             dark_mode: true,
+            oled: false,
             gradient_level: GradientLevel::Subtle,
+            ambient: false,
         }
     }
 }
@@ -130,12 +153,23 @@ impl Palette {
     pub fn from_settings(s: &ThemeSettings) -> Self {
         let (accent_a, accent_b) = s.preset.swatch();
         let mix = s.gradient_level.mix();
-        let neutral = s.preset == AccentPreset::Graphite;
+        let neutral = matches!(s.preset, AccentPreset::Graphite | AccentPreset::Oled);
         let surface_tint = lerp_color(accent_a, accent_b, 0.35);
         let luminance = |c: Color32| 0.299 * (c.r() as f32) + 0.587 * (c.g() as f32) + 0.114 * (c.b() as f32);
 
         if s.dark_mode {
-            let (window, panel, card, card_hi, outline, muted, primary_fill) = if neutral {
+            let (window, panel, card, card_hi, outline, muted, primary_fill) = if s.oled {
+                let tint = if neutral { Color32::from_rgb(120, 120, 128) } else { surface_tint };
+                (
+                    Color32::BLACK,
+                    lerp_color(Color32::from_rgb(4, 4, 5), tint, 0.04),
+                    lerp_color(Color32::from_rgb(13, 13, 15), tint, 0.08),
+                    lerp_color(Color32::from_rgb(28, 28, 32), tint, 0.14),
+                    lerp_color(Color32::from_rgb(38, 38, 44), accent_a, if neutral { 0.0 } else { 0.28 }),
+                    Color32::from_rgb(152, 152, 160),
+                    if neutral { Color32::from_rgb(245, 245, 248) } else { accent_a },
+                )
+            } else if neutral {
                 (
                     Color32::from_rgb(28, 28, 30),
                     Color32::from_rgb(20, 20, 22),
@@ -147,10 +181,10 @@ impl Palette {
                 )
             } else {
                 (
-                    lerp_color(Color32::from_rgb(20, 20, 24), surface_tint, 0.14),
-                    lerp_color(Color32::from_rgb(14, 14, 18), surface_tint, 0.10),
-                    lerp_color(Color32::from_rgb(28, 28, 34), surface_tint, 0.16),
-                    lerp_color(Color32::from_rgb(44, 44, 52), surface_tint, 0.22),
+                    lerp_color(Color32::from_rgb(20, 20, 24), surface_tint, 0.05),
+                    lerp_color(Color32::from_rgb(14, 14, 18), surface_tint, 0.03),
+                    lerp_color(Color32::from_rgb(28, 28, 34), surface_tint, 0.06),
+                    lerp_color(Color32::from_rgb(44, 44, 52), surface_tint, 0.09),
                     lerp_color(Color32::from_rgb(60, 60, 68), accent_a, 0.32),
                     lerp_color(Color32::from_rgb(166, 166, 176), accent_b, 0.18),
                     accent_a,

@@ -58,19 +58,98 @@ pub struct LauncherApp {
     pub budget_text: String,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Look {
+    Primary,
+    Soft,
+    Danger,
+    Choice(bool),
+    Hero,
+}
+
+fn with_alpha(c: Color32, a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+fn contrast(c: Color32) -> Color32 {
+    let l = 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
+    if l > 150.0 { Color32::from_rgb(16, 16, 20) } else { Color32::WHITE }
+}
+
+/// Accent outline that fades in while the pointer is over `rect`.
+fn hover_outline(ui: &Ui, rect: Rect, radius: u8, pal: &Palette, id: impl std::hash::Hash) {
+    let hov = ui.ctx().animate_bool_with_time(egui::Id::new(id), ui.rect_contains_pointer(rect), 0.18);
+    if hov > 0.0 {
+        let c = lerp_color(pal.accent_a, pal.accent_b, 0.5);
+        ui.painter().rect_stroke(rect, CornerRadius::same(radius), Stroke::new(1.0_f32, with_alpha(c, (hov * 120.0) as u8)), StrokeKind::Inside);
+    }
+}
+
+/// A flat button: the fill eases toward the accent on hover, nothing else moves.
+fn button(ui: &mut Ui, text: &str, look: Look, size: f32, min_h: f32, radius: u8, min_w: f32, pal: &Palette) -> egui::Response {
+    let enabled = ui.is_enabled();
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(size), Color32::WHITE);
+    let desired = Vec2::new((galley.size().x + 36.0).max(min_w), min_h.max(galley.size().y + 16.0));
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let hov = ui.ctx().animate_bool_with_time(resp.id.with("hov"), resp.hovered() && enabled, 0.12);
+    if resp.hovered() && enabled {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let accent = pal.accent_a;
+    let (mut fill, mut text_col) = match look {
+        Look::Primary | Look::Hero => {
+            let base = pal.primary_fill;
+            let f = lerp_color(base, Color32::WHITE, hov * 0.12);
+            (f, contrast(f))
+        }
+        Look::Soft | Look::Choice(false) => (lerp_color(pal.card_hi, accent, hov * 0.22), pal.text),
+        Look::Choice(true) => {
+            let f = lerp_color(pal.primary_fill, accent, 0.5 + hov * 0.2);
+            (f, contrast(f))
+        }
+        Look::Danger => (lerp_color(pal.danger, Color32::WHITE, hov * 0.15), Color32::WHITE),
+    };
+    if !enabled {
+        fill = pal.card_hi.gamma_multiply(0.6);
+        text_col = pal.muted.gamma_multiply(0.7);
+    }
+    ui.painter().rect_filled(rect, CornerRadius::same(radius), fill);
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(size), text_col);
+    resp
+}
+
 fn pill(ui: &mut Ui, text: &str, primary: bool, pal: &Palette) -> egui::Response {
-    let (fill, color) = if primary { (pal.primary_fill, pal.primary_text) } else { (pal.card_hi, pal.text) };
-    ui.add(
-        egui::Button::new(RichText::new(text).size(14.0).color(color))
-            .fill(fill)
-            .corner_radius(CornerRadius::same(20))
-            .min_size(Vec2::new(0.0, 38.0)),
-    )
+    button(ui, text, if primary { Look::Primary } else { Look::Soft }, 14.0, 38.0, 20, 0.0, pal)
 }
 
 fn choice(ui: &mut Ui, text: &str, on: bool, pal: &Palette) -> egui::Response {
-    let (fill, color) = if on { (pal.primary_fill, pal.primary_text) } else { (pal.card_hi, pal.text) };
-    ui.add(egui::Button::new(RichText::new(text).size(13.5).color(color)).fill(fill).corner_radius(CornerRadius::same(18)).min_size(Vec2::new(0.0, 34.0)))
+    button(ui, text, Look::Choice(on), 13.5, 34.0, 18, 0.0, pal)
+}
+
+/// Slow drifting accent glow in the page background; kept clear of the panel's corners.
+fn ambient_glow(ui: &Ui, pal: &Palette, t: f64, on: bool) {
+    if !on {
+        return;
+    }
+    let r = ui.max_rect();
+    if r.width() < 500.0 || r.height() < 400.0 {
+        return;
+    }
+    let t = t as f32;
+    let p = ui.painter();
+    let radius = (r.height() * 0.30).min(220.0);
+    let orbs = [
+        (0.30 + 0.10 * (t * 0.23).sin(), 0.34 + 0.08 * (t * 0.31).cos(), pal.accent_a),
+        (0.70 + 0.08 * (t * 0.19).cos(), 0.66 + 0.08 * (t * 0.27).sin(), pal.accent_b),
+    ];
+    let layers = ((pal.mix * 60.0) as i32).clamp(6, 26);
+    for (fx, fy, color) in orbs {
+        let c = egui::pos2(r.left() + r.width() * fx, r.top() + r.height() * fy);
+        for i in 0..layers {
+            let k = i as f32 / layers as f32;
+            p.circle_filled(c, radius * (1.0 - k * 0.97), with_alpha(color, 2));
+        }
+    }
 }
 
 fn card() -> Frame {
@@ -277,6 +356,14 @@ impl LauncherApp {
             let fill = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), bg_alpha);
             ui.painter().rect_filled(pr, CornerRadius::same(16), fill);
         }
+        if sel_t > 0.01 {
+            let h = 26.0 * sel_t;
+            let bar = Rect::from_center_size(egui::pos2(rect.left() + 3.0, pr.center().y), Vec2::new(4.0, h));
+            ui.painter().rect_filled(bar, CornerRadius::same(3), lerp_color(pal.accent_a, pal.accent_b, 0.5));
+        }
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
         let fg = lerp_color(pal.muted, pal.text, sel_t.max(hov_t * 0.65));
         draw_icon(ui.painter(), pr.center(), tab, fg);
         ui.painter().text(
@@ -322,19 +409,12 @@ impl LauncherApp {
             ui.add_space(16.0);
             ui.horizontal(|ui| {
                 if running {
-                    let stop = egui::Button::new(RichText::new("Stop").size(15.0).color(Color32::WHITE))
-                        .fill(pal.danger)
-                        .corner_radius(CornerRadius::same(22))
-                        .min_size(Vec2::new(110.0, 42.0));
-                    if ui.add(stop).clicked() {
+                    if button(ui, "Stop", Look::Danger, 15.0, 44.0, 22, 120.0, pal).clicked() {
                         backend::stop_game(&self.running, &self.log_tx);
                     }
                 } else {
-                    let play = egui::Button::new(RichText::new("Play").size(15.0).color(pal.primary_text))
-                        .fill(pal.primary_fill)
-                        .corner_radius(CornerRadius::same(22))
-                        .min_size(Vec2::new(110.0, 42.0));
-                    if ui.add_enabled(ready, play).clicked() {
+                    let clicked = ui.add_enabled_ui(ready, |ui| button(ui, "Play", Look::Hero, 16.0, 44.0, 22, 128.0, pal)).inner.clicked();
+                    if clicked {
                         self.start_game();
                         self.tab = Tab::Logs;
                     }
@@ -369,7 +449,7 @@ impl LauncherApp {
         ];
         ui.columns(4, |cols| {
             for (i, (value, label)) in stats.iter().enumerate() {
-                card().fill(pal.card).inner_margin(Margin::same(16)).show(&mut cols[i], |ui| {
+                let stat = card().fill(pal.card).inner_margin(Margin::same(16)).show(&mut cols[i], |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
                         let (r, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
@@ -381,6 +461,7 @@ impl LauncherApp {
                         });
                     });
                 });
+                hover_outline(&cols[i], stat.response.rect, 22, pal, ("stat", i));
             }
         });
 
@@ -395,8 +476,8 @@ impl LauncherApp {
             ("Wine / Proton found".to_string(), self.wine_ok, Tab::Settings),
         ];
         let rows = if cfg!(target_os = "linux") { rows } else { rows.into_iter().take(3).collect() };
-        for (text, ok, target) in rows {
-            card().fill(pal.card).inner_margin(Margin::symmetric(18, 12)).show(ui, |ui| {
+        for (row_i, (text, ok, target)) in rows.into_iter().enumerate() {
+            let row = card().fill(pal.card).inner_margin(Margin::symmetric(18, 12)).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
@@ -409,6 +490,7 @@ impl LauncherApp {
                     });
                 });
             });
+            hover_outline(ui, row.response.rect, 22, pal, ("row", row_i));
             ui.add_space(2.0);
         }
         ui.add_space(14.0);
@@ -484,10 +566,10 @@ impl LauncherApp {
                         (Some(_), None) => "Reinstall",
                     }
                 };
-                if ui.add_enabled(!is_installing, egui::Button::new(RichText::new(label).size(14.0).color(pal.primary_text)).fill(pal.primary_fill).corner_radius(CornerRadius::same(20)).min_size(Vec2::new(0.0, 38.0))).clicked() {
+                if ui.add_enabled_ui(!is_installing, |ui| pill(ui, label, true, pal)).inner.clicked() {
                     self.start_install();
                 }
-                if ui.add_enabled(!is_installing, egui::Button::new(RichText::new("Install from .zip").size(14.0).color(pal.text)).fill(pal.card_hi).corner_radius(CornerRadius::same(20)).min_size(Vec2::new(0.0, 38.0))).clicked()
+                if ui.add_enabled_ui(!is_installing, |ui| pill(ui, "Install from .zip", false, pal)).inner.clicked()
                     && let Some(zip) = rfd::FileDialog::new().add_filter("Zip archive", &["zip"]).pick_file()
                 {
                     let cfg = self.config.clone();
@@ -536,7 +618,7 @@ impl LauncherApp {
                             (Some(_), true) => "Update",
                             (Some(_), false) => "Reinstall",
                         };
-                        if ui.add_enabled(!is_installing, egui::Button::new(btn_text).corner_radius(CornerRadius::same(16))).clicked() {
+                        if ui.add_enabled_ui(!is_installing, |ui| pill(ui, btn_text, false, pal)).inner.clicked() {
                             let cfg = self.config.clone();
                             let tx = self.log_tx.clone();
                             let busy = self.installing.clone();
@@ -559,7 +641,7 @@ impl LauncherApp {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if !need_action.is_empty()
-                    && ui.add_enabled(!is_installing, egui::Button::new(RichText::new("Download / Update all").size(14.0).color(pal.primary_text)).fill(pal.primary_fill).corner_radius(CornerRadius::same(20)).min_size(Vec2::new(0.0, 36.0))).clicked()
+                    && ui.add_enabled_ui(!is_installing, |ui| pill(ui, "Download / Update all", true, pal)).inner.clicked()
                 {
                     let cfg = self.config.clone();
                     let tx = self.log_tx.clone();
@@ -726,10 +808,19 @@ impl LauncherApp {
                 ui.set_min_width(ui.available_width());
                 ui.label(RichText::new("Appearance").size(16.0).color(pal.text));
                 ui.add_space(4.0);
+                ui.label(RichText::new("Mode").size(13.0).color(pal.muted));
                 ui.horizontal(|ui| {
-                    changed |= ui.checkbox(&mut self.config.theme.dark_mode, "Dark mode").changed();
+                    for (label, dark, oled) in [("Dark", true, false), ("OLED black", true, true), ("Light", false, false)] {
+                        let on = self.config.theme.dark_mode == dark && self.config.theme.oled == oled;
+                        if choice(ui, label, on, pal).clicked() {
+                            self.config.theme.dark_mode = dark;
+                            self.config.theme.oled = oled;
+                            changed = true;
+                        }
+                    }
                 });
                 ui.add_space(6.0);
+                ui.label(RichText::new("Accent").size(13.0).color(pal.muted));
                 ui.horizontal_wrapped(|ui| {
                     for p in AccentPreset::ALL {
                         let (c1, c2) = p.swatch();
@@ -740,6 +831,10 @@ impl LauncherApp {
                         ui.painter().text(rect.center() - Vec2::new(0.0, 4.0), Align2::CENTER_CENTER, p.label(), FontId::proportional(12.5), pal.text);
                         if self.config.theme.preset == p {
                             ui.painter().rect_stroke(rect, CornerRadius::same(21), Stroke::new(2.0_f32, c1), StrokeKind::Inside);
+                        }
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            ui.painter().rect_stroke(rect, CornerRadius::same(21), Stroke::new(1.5_f32, with_alpha(c2, 200)), StrokeKind::Inside);
                         }
                         if resp.clicked() {
                             self.config.theme.preset = p;
@@ -870,6 +965,7 @@ impl eframe::App for LauncherApp {
                     .inner_margin(Margin::same(18))
                     .show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
+                    ambient_glow(ui, &pal, now, self.config.theme.ambient);
                     ui.multiply_opacity(ease);
                     ui.add_space((1.0 - ease) * 8.0);
                     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.tab {
