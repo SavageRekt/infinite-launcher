@@ -672,6 +672,9 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig) {
     if cfg.resolution != "default" {
         cmd.env("LARP_RESOLUTION", &cfg.resolution);
     }
+    if cfg.descriptor_stripes > 0 {
+        cmd.env("LARP_DESCRIPTOR_STRIPES", cfg.descriptor_stripes.to_string());
+    }
     let bin = root.join("bin");
     let shader_replace = bin.join("shader-replace");
     if shader_replace.exists() {

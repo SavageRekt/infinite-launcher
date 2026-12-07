@@ -740,6 +740,17 @@ impl LauncherApp {
                 }
             });
             ui.add_space(12.0);
+            ui.label(RichText::new("Descriptor locking (v0.5.0+)").size(15.0).color(pal.text));
+            ui.label(RichText::new("Spreads descriptor-heap locking across stripes to reduce contention in busy scenes.").size(12.5).color(pal.muted));
+            ui.horizontal(|ui| {
+                for (mode, label) in [(0u8, "Default"), (1, "1024 stripes"), (2, "16384 stripes")] {
+                    if choice(ui, label, self.config.descriptor_stripes == mode, pal).clicked() {
+                        self.config.descriptor_stripes = mode;
+                        changed = true;
+                    }
+                }
+            });
+            ui.add_space(12.0);
             changed |= ui.checkbox(&mut self.config.intro, "Play the intro video").changed();
         });
         ui.add_space(10.0);
