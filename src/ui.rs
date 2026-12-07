@@ -201,32 +201,43 @@ fn draw_icon(p: &egui::Painter, c: egui::Pos2, tab: Tab, col: Color32) {
     }
 }
 
-/// The Infinite mark: two linked rings on a spinning gradient disc.
+/// The Infinite mark: two linked rings that breathe slowly. Colour accents get a gradient disc with
+/// rings that contrast with it; neutral accents (OLED, Graphite) get a plain outlined mark.
 fn logo(ui: &mut Ui, pal: &Palette) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(54.0), Sense::hover());
     let c = rect.center();
     let t = ui.ctx().input(|i| i.time) as f32;
     let p = ui.painter();
-
-    let mut mesh = egui::Mesh::default();
-    let segs = 36usize;
+    let (a, b) = (pal.accent_a, pal.accent_b);
+    let spread = |x: Color32| x.r().max(x.g()).max(x.b()) - x.r().min(x.g()).min(x.b());
+    let neutral = spread(a) < 24 && spread(b) < 24;
     let r = 27.0_f32;
-    mesh.colored_vertex(c, lerp_color(pal.accent_a, pal.accent_b, 0.5));
-    for i in 0..=segs {
-        let a = (i as f32) * std::f32::consts::TAU / (segs as f32);
-        let pos = c + Vec2::new(a.cos() * r, a.sin() * r);
-        let mix = 0.5 + 0.5 * (a - t * 1.4).sin();
-        mesh.colored_vertex(pos, lerp_color(pal.accent_a, pal.accent_b, mix));
+    let ring_col;
+    if neutral {
+        p.circle_filled(c, r, pal.card);
+        p.circle_stroke(c, r - 0.75, Stroke::new(1.5_f32, with_alpha(pal.text, 70)));
+        ring_col = pal.text;
+    } else {
+        let mut mesh = egui::Mesh::default();
+        let segs = 36usize;
+        mesh.colored_vertex(c, lerp_color(a, b, 0.5));
+        for i in 0..=segs {
+            let ang = (i as f32) * std::f32::consts::TAU / (segs as f32);
+            let pos = c + Vec2::new(ang.cos() * r, ang.sin() * r);
+            let mix = 0.5 + 0.5 * (ang - t * 0.7).sin();
+            mesh.colored_vertex(pos, lerp_color(a, b, mix));
+        }
+        for i in 1..=segs {
+            mesh.add_triangle(0, i as u32, (i + 1) as u32);
+        }
+        p.add(egui::Shape::mesh(mesh));
+        ring_col = contrast(lerp_color(a, b, 0.5));
     }
-    for i in 1..=segs {
-        mesh.add_triangle(0, i as u32, (i + 1) as u32);
-    }
-    p.add(egui::Shape::mesh(mesh));
-
-    let s = Stroke::new(3.0_f32, Color32::WHITE);
-    p.circle_stroke(c - Vec2::new(6.5, 0.0), 8.0, s);
-    p.circle_stroke(c + Vec2::new(6.5, 0.0), 8.0, s);
-    ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+    let sep = 6.5 + 0.6 * (t * 1.1).sin();
+    let s = Stroke::new(2.6_f32, ring_col);
+    p.circle_stroke(c - Vec2::new(sep, 0.0), 8.0, s);
+    p.circle_stroke(c + Vec2::new(sep, 0.0), 8.0, s);
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
 }
 
 fn fmt_time(secs: u64) -> String {
@@ -435,10 +446,11 @@ impl LauncherApp {
         });
         let hr = hero.response.rect;
         let line = Rect::from_min_max(egui::pos2(hr.left() + 26.0, hr.bottom() - 4.0), egui::pos2(hr.right() - 26.0, hr.bottom() - 2.0));
-        let phase = 0.5 + 0.5 * ((ui.ctx().input(|i| i.time) as f32) * 0.7).sin();
-        let c_left = lerp_color(lerp_color(pal.card, a, 0.75), lerp_color(pal.card, b, 0.75), phase * 0.35);
-        let c_right = lerp_color(lerp_color(pal.card, b, 0.75), lerp_color(pal.card, a, 0.75), phase * 0.35);
-        gradient_h(ui.painter(), line, c_left, c_right);
+        let mid = lerp_color(a, b, 0.5 + 0.5 * ((ui.ctx().input(|i| i.time) as f32) * 0.5).sin());
+        let clear = with_alpha(mid, 0);
+        let (l, r) = (Rect::from_min_max(line.min, egui::pos2(line.center().x, line.max.y)), Rect::from_min_max(egui::pos2(line.center().x, line.min.y), line.max));
+        gradient_h(ui.painter(), l, clear, mid);
+        gradient_h(ui.painter(), r, mid, clear);
 
         ui.add_space(14.0);
         let stats = [

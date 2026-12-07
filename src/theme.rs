@@ -83,6 +83,7 @@ pub enum GradientLevel {
     Vivid,
 }
 
+#[allow(dead_code)]
 impl GradientLevel {
     pub const ALL: [Self; 3] = [Self::Subtle, Self::Balanced, Self::Vivid];
 
@@ -128,6 +129,7 @@ impl Default for ThemeSettings {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
 pub struct Palette {
     /// Outer window / sidebar background.
     pub window: Color32,
@@ -322,17 +324,5 @@ pub fn gradient_h(painter: &egui::Painter, rect: Rect, left: Color32, right: Col
         mesh.add_triangle(k, k + 1, k + 2);
         mesh.add_triangle(k + 1, k + 3, k + 2);
     }
-    painter.add(Shape::mesh(mesh));
-}
-
-/// Vertical gradient block.
-pub fn gradient_v(painter: &egui::Painter, rect: Rect, top: Color32, bottom: Color32) {
-    let mut mesh = Mesh::default();
-    mesh.colored_vertex(rect.left_top(), top);
-    mesh.colored_vertex(rect.right_top(), top);
-    mesh.colored_vertex(rect.left_bottom(), bottom);
-    mesh.colored_vertex(rect.right_bottom(), bottom);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(1, 3, 2);
     painter.add(Shape::mesh(mesh));
 }
