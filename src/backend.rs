@@ -12,6 +12,19 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{AppConfig, Profile, default_data_dir};
 
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn apply_no_window(cmd: &mut Command) {
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    #[cfg(not(target_os = "windows"))]
+    let _ = cmd;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogKind {
     Info,
@@ -362,7 +375,10 @@ pub fn resolve_token(cfg_token: &str) -> Option<String> {
             return Some(val.trim().to_string());
         }
     }
-    if let Ok(out) = Command::new("gh").args(["auth", "token"]).stderr(Stdio::null()).output()
+    let mut gh = Command::new("gh");
+    gh.args(["auth", "token"]).stderr(Stdio::null());
+    apply_no_window(&mut gh);
+    if let Ok(out) = gh.output()
         && out.status.success()
     {
         let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -395,9 +411,44 @@ fn extract(zip_path: &Path, dest: &Path) -> Result<(), String> {
     let file = std::fs::File::open(zip_path).map_err(|e| e.to_string())?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+
+    // Release zips (e.g. infinite-v0.3.0-win64.zip) often contain a top-level `bin/` directory.
+    // When extracting into `<install_dir>/bin`, strip the leading `bin/` component so files land
+    // in `<install_dir>/bin/larp.exe` instead of `<install_dir>/bin/bin/larp.exe`.
+    let dest_is_bin = dest.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin"));
+    let mut has_nested_bin = false;
+    let mut has_root_larp = false;
+    if dest_is_bin {
+        for i in 0..archive.len() {
+            if let Ok(entry) = archive.by_index(i)
+                && let Some(rel) = entry.enclosed_name()
+            {
+                let mut comps = rel.components();
+                if let Some(first) = comps.next() {
+                    let s = first.as_os_str().to_string_lossy();
+                    if s.eq_ignore_ascii_case("larp.exe") && comps.next().is_none() {
+                        has_root_larp = true;
+                    } else if s.eq_ignore_ascii_case("bin") {
+                        has_nested_bin = true;
+                    }
+                }
+            }
+        }
+    }
+    let strip_bin = dest_is_bin && has_nested_bin && !has_root_larp;
+
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
         let Some(rel) = entry.enclosed_name() else { continue };
+        let rel = if strip_bin {
+            match rel.strip_prefix("bin").or_else(|_| rel.strip_prefix("BIN")) {
+                Ok(stripped) if stripped.as_os_str().is_empty() => continue,
+                Ok(stripped) => stripped.to_path_buf(),
+                Err(_) => rel,
+            }
+        } else {
+            rel
+        };
         let out = dest.join(rel);
         if entry.is_dir() {
             let _ = std::fs::create_dir_all(&out);
@@ -413,6 +464,41 @@ fn extract(zip_path: &Path, dest: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn merge_dir_into(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)?.flatten() {
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            merge_dir_into(&from, &to)?;
+            let _ = std::fs::remove_dir(&from);
+        } else {
+            if to.exists() {
+                let _ = std::fs::remove_file(&to);
+            }
+            if std::fs::rename(&from, &to).is_err() {
+                std::fs::copy(&from, &to)?;
+                let _ = std::fs::remove_file(&from);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Repairs installs from earlier launcher versions that extracted `bin/larp.exe` into `bin/bin/larp.exe`.
+pub fn repair_nested_bin(install_dir: &Path) -> bool {
+    let bin = install_dir.join("bin");
+    let nested = bin.join("bin");
+    if !nested.join("larp.exe").exists() {
+        return false;
+    }
+    if merge_dir_into(&nested, &bin).is_ok() {
+        let _ = std::fs::remove_dir_all(&nested);
+        return bin.join("larp.exe").exists();
+    }
+    false
 }
 
 pub fn default_bindings() -> &'static str {
@@ -753,7 +839,9 @@ pub fn launch_game(cfg: AppConfig, running: RunningChild, tx: Sender<LogEntry>) 
         c.arg(&exe);
         c
     } else {
-        Command::new(&exe)
+        let mut c = Command::new(&exe);
+        apply_no_window(&mut c);
+        c
     };
     cmd.current_dir(&cfg.install_dir).args(&args);
     apply_env(&mut cmd, &cfg);
@@ -816,5 +904,68 @@ pub fn stop_game(running: &RunningChild, tx: &Sender<LogEntry>) {
     if let Some(c) = slot.as_mut() {
         let _ = c.kill();
         push_log(tx, LogKind::Info, "Stopping the game.");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn make_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let f = std::fs::File::create(path).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        for (name, data) in entries {
+            zw.start_file(*name, opts).unwrap();
+            zw.write_all(data).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    #[test]
+    fn extract_strips_nested_bin_prefix() {
+        let tmp = std::env::temp_dir().join(format!("inf-test-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let zip_path = tmp.join("pkg.zip");
+        make_zip(&zip_path, &[("bin/larp.exe", b"MZ"), ("bin/shader-replace/a.dxil", b"dx")]);
+
+        let bin = tmp.join("bin");
+        extract(&zip_path, &bin).unwrap();
+        assert!(bin.join("larp.exe").exists());
+        assert!(bin.join("shader-replace/a.dxil").exists());
+        assert!(!bin.join("bin").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn extract_keeps_flat_zip() {
+        let tmp = std::env::temp_dir().join(format!("inf-test-flat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let zip_path = tmp.join("pkg.zip");
+        make_zip(&zip_path, &[("larp.exe", b"MZ"), ("shader-replace/a.dxil", b"dx")]);
+
+        let bin = tmp.join("bin");
+        extract(&zip_path, &bin).unwrap();
+        assert!(bin.join("larp.exe").exists());
+        assert!(bin.join("shader-replace/a.dxil").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn repair_nested_bin_migrates_files() {
+        let tmp = std::env::temp_dir().join(format!("inf-test-repair-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("bin/bin/shader-replace")).unwrap();
+        std::fs::write(tmp.join("bin/bin/larp.exe"), b"MZ").unwrap();
+        std::fs::write(tmp.join("bin/bin/shader-replace/x.dxil"), b"ok").unwrap();
+
+        assert!(repair_nested_bin(&tmp));
+        assert!(tmp.join("bin/larp.exe").exists());
+        assert!(tmp.join("bin/shader-replace/x.dxil").exists());
+        assert!(!tmp.join("bin/bin").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

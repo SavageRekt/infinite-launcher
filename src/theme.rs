@@ -9,15 +9,23 @@ pub enum AccentPreset {
     Emerald,
     Oceanic,
     Graphite,
+    Crimson,
+    Amethyst,
+    AmberGold,
+    NordFrost,
 }
 
 impl AccentPreset {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 10] = [
         Self::SunsetDusk,
         Self::SolarOrchid,
         Self::CyberPlum,
         Self::Emerald,
         Self::Oceanic,
+        Self::Crimson,
+        Self::Amethyst,
+        Self::AmberGold,
+        Self::NordFrost,
         Self::Graphite,
     ];
 
@@ -28,6 +36,10 @@ impl AccentPreset {
             Self::CyberPlum => "Cyber Plum",
             Self::Emerald => "Emerald",
             Self::Oceanic => "Oceanic",
+            Self::Crimson => "Crimson",
+            Self::Amethyst => "Amethyst",
+            Self::AmberGold => "Amber Gold",
+            Self::NordFrost => "Nord Frost",
             Self::Graphite => "Graphite",
         }
     }
@@ -39,6 +51,10 @@ impl AccentPreset {
             Self::CyberPlum => (Color32::from_rgb(186, 104, 255), Color32::from_rgb(255, 138, 76)),
             Self::Emerald => (Color32::from_rgb(56, 211, 153), Color32::from_rgb(59, 130, 246)),
             Self::Oceanic => (Color32::from_rgb(56, 189, 248), Color32::from_rgb(129, 140, 248)),
+            Self::Crimson => (Color32::from_rgb(239, 68, 68), Color32::from_rgb(249, 115, 22)),
+            Self::Amethyst => (Color32::from_rgb(168, 85, 247), Color32::from_rgb(236, 72, 153)),
+            Self::AmberGold => (Color32::from_rgb(245, 158, 11), Color32::from_rgb(251, 191, 36)),
+            Self::NordFrost => (Color32::from_rgb(136, 192, 208), Color32::from_rgb(129, 161, 193)),
             Self::Graphite => (Color32::from_rgb(170, 170, 178), Color32::from_rgb(110, 110, 120)),
         }
     }
@@ -114,38 +130,94 @@ impl Palette {
     pub fn from_settings(s: &ThemeSettings) -> Self {
         let (accent_a, accent_b) = s.preset.swatch();
         let mix = s.gradient_level.mix();
+        let neutral = s.preset == AccentPreset::Graphite;
+        let surface_tint = lerp_color(accent_a, accent_b, 0.35);
+        let luminance = |c: Color32| 0.299 * (c.r() as f32) + 0.587 * (c.g() as f32) + 0.114 * (c.b() as f32);
+
         if s.dark_mode {
+            let (window, panel, card, card_hi, outline, muted, primary_fill) = if neutral {
+                (
+                    Color32::from_rgb(28, 28, 30),
+                    Color32::from_rgb(20, 20, 22),
+                    Color32::from_rgb(38, 38, 41),
+                    Color32::from_rgb(56, 56, 60),
+                    Color32::from_rgb(72, 72, 78),
+                    Color32::from_rgb(168, 168, 174),
+                    Color32::from_rgb(245, 245, 248),
+                )
+            } else {
+                (
+                    lerp_color(Color32::from_rgb(20, 20, 24), surface_tint, 0.14),
+                    lerp_color(Color32::from_rgb(14, 14, 18), surface_tint, 0.10),
+                    lerp_color(Color32::from_rgb(28, 28, 34), surface_tint, 0.16),
+                    lerp_color(Color32::from_rgb(44, 44, 52), surface_tint, 0.22),
+                    lerp_color(Color32::from_rgb(60, 60, 68), accent_a, 0.32),
+                    lerp_color(Color32::from_rgb(166, 166, 176), accent_b, 0.18),
+                    accent_a,
+                )
+            };
+            let primary_text = if luminance(primary_fill) > 155.0 {
+                Color32::from_rgb(18, 18, 22)
+            } else {
+                Color32::WHITE
+            };
             Self {
-                window: Color32::from_rgb(31, 31, 31),
-                panel: Color32::from_rgb(22, 22, 22),
-                card: Color32::from_rgb(40, 40, 40),
-                card_hi: Color32::from_rgb(58, 58, 58),
-                text: Color32::from_rgb(240, 240, 240),
-                muted: Color32::from_rgb(170, 170, 170),
-                outline: Color32::from_rgb(62, 62, 62),
+                window,
+                panel,
+                card,
+                card_hi,
+                text: Color32::from_rgb(244, 244, 248),
+                muted,
+                outline,
                 accent_a,
                 accent_b,
                 mix,
-                primary_fill: Color32::from_rgb(250, 250, 250),
-                primary_text: Color32::from_rgb(20, 20, 20),
+                primary_fill,
+                primary_text,
                 success: Color32::from_rgb(74, 222, 128),
                 warning: Color32::from_rgb(251, 191, 36),
                 danger: Color32::from_rgb(248, 113, 113),
             }
         } else {
+            let (window, panel, card, card_hi, outline, muted, primary_fill) = if neutral {
+                (
+                    Color32::from_rgb(232, 232, 234),
+                    Color32::from_rgb(248, 248, 249),
+                    Color32::from_rgb(236, 236, 238),
+                    Color32::from_rgb(218, 218, 222),
+                    Color32::from_rgb(204, 204, 210),
+                    Color32::from_rgb(98, 98, 106),
+                    Color32::from_rgb(28, 28, 30),
+                )
+            } else {
+                (
+                    lerp_color(Color32::from_rgb(230, 232, 236), surface_tint, 0.18),
+                    lerp_color(Color32::from_rgb(248, 249, 251), surface_tint, 0.08),
+                    lerp_color(Color32::from_rgb(236, 238, 242), surface_tint, 0.14),
+                    lerp_color(Color32::from_rgb(218, 222, 228), surface_tint, 0.20),
+                    lerp_color(Color32::from_rgb(200, 204, 212), accent_a, 0.30),
+                    lerp_color(Color32::from_rgb(92, 94, 104), accent_b, 0.16),
+                    lerp_color(accent_a, Color32::from_rgb(20, 20, 24), 0.18),
+                )
+            };
+            let primary_text = if luminance(primary_fill) > 165.0 {
+                Color32::from_rgb(18, 18, 22)
+            } else {
+                Color32::WHITE
+            };
             Self {
-                window: Color32::from_rgb(232, 232, 234),
-                panel: Color32::from_rgb(248, 248, 249),
-                card: Color32::from_rgb(236, 236, 238),
-                card_hi: Color32::from_rgb(218, 218, 222),
-                text: Color32::from_rgb(24, 24, 26),
-                muted: Color32::from_rgb(98, 98, 106),
-                outline: Color32::from_rgb(208, 208, 214),
+                window,
+                panel,
+                card,
+                card_hi,
+                text: Color32::from_rgb(22, 22, 26),
+                muted,
+                outline,
                 accent_a,
                 accent_b,
                 mix,
-                primary_fill: Color32::from_rgb(28, 28, 30),
-                primary_text: Color32::WHITE,
+                primary_fill,
+                primary_text,
                 success: Color32::from_rgb(22, 163, 74),
                 warning: Color32::from_rgb(217, 119, 6),
                 danger: Color32::from_rgb(220, 38, 38),

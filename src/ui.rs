@@ -157,9 +157,13 @@ fn fmt_time(secs: u64) -> String {
 impl LauncherApp {
     pub fn new(initial_tab: Option<Tab>) -> Self {
         let config = AppConfig::load();
+        let repaired_bin = backend::repair_nested_bin(&config.install_dir);
         let wine_ok = backend::wine_available(&config.linux.wine_binary);
         let (log_tx, log_rx) = mpsc::channel();
         backend::push_log(&log_tx, LogKind::Info, format!("Ready on {} ({}).", std::env::consts::OS, std::env::consts::ARCH));
+        if repaired_bin {
+            backend::push_log(&log_tx, LogKind::Setup, "Repaired nested bin/bin/ runtime layout automatically.");
+        }
         let latest: Arc<Mutex<Option<ReleaseInfo>>> = Arc::new(Mutex::new(None));
         let launcher_latest = Arc::new(Mutex::new(None));
         let upscaler_latest: Arc<Mutex<[Option<String>; 3]>> = Arc::new(Mutex::new([None, None, None]));
@@ -269,7 +273,7 @@ impl LauncherApp {
         let pr = Rect::from_center_size(rect.center_top() + Vec2::new(0.0, 17.0), Vec2::new(w, 32.0));
         let bg_alpha = (sel_t.max(hov_t * 0.55) * 255.0) as u8;
         if bg_alpha > 0 {
-            let base = lerp_color(pal.card, pal.card_hi, sel_t);
+            let base = lerp_color(pal.card_hi, pal.accent_a, sel_t * 0.35);
             let fill = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), bg_alpha);
             ui.painter().rect_filled(pr, CornerRadius::same(16), fill);
         }
@@ -735,7 +739,7 @@ impl LauncherApp {
                         gradient_h(ui.painter(), bar, c1, c2);
                         ui.painter().text(rect.center() - Vec2::new(0.0, 4.0), Align2::CENTER_CENTER, p.label(), FontId::proportional(12.5), pal.text);
                         if self.config.theme.preset == p {
-                            ui.painter().rect_stroke(rect, CornerRadius::same(21), Stroke::new(1.5_f32, pal.text), StrokeKind::Inside);
+                            ui.painter().rect_stroke(rect, CornerRadius::same(21), Stroke::new(2.0_f32, c1), StrokeKind::Inside);
                         }
                         if resp.clicked() {
                             self.config.theme.preset = p;
@@ -859,7 +863,12 @@ impl eframe::App for LauncherApp {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(pal.window).inner_margin(Margin { left: 0, right: 12, top: 12, bottom: 12 }))
             .show(ctx, |ui| {
-                Frame::new().fill(pal.panel).corner_radius(CornerRadius::same(26)).inner_margin(Margin::same(18)).show(ui, |ui| {
+                Frame::new()
+                    .fill(pal.panel)
+                    .stroke(Stroke::new(1.0_f32, pal.outline))
+                    .corner_radius(CornerRadius::same(26))
+                    .inner_margin(Margin::same(18))
+                    .show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
                     ui.multiply_opacity(ease);
                     ui.add_space((1.0 - ease) * 8.0);
