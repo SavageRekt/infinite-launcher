@@ -672,9 +672,23 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig) {
     if cfg.resolution != "default" {
         cmd.env("LARP_RESOLUTION", &cfg.resolution);
     }
-    if cfg.descriptor_stripes > 0 {
-        cmd.env("LARP_DESCRIPTOR_STRIPES", cfg.descriptor_stripes.to_string());
+    if cfg.upscaler != "auto" {
+        cmd.env("LARP_UPSCALER", &cfg.upscaler);
     }
+    if cfg.upscaler_scale != "default" {
+        cmd.env("LARP_UPSCALER_SCALE", &cfg.upscaler_scale);
+    }
+    if cfg.frame_generation != "off" {
+        cmd.env("LARP_FRAME_GENERATION", &cfg.frame_generation);
+    }
+    if cfg.reflex != "default" {
+        cmd.env("LARP_REFLEX", &cfg.reflex);
+    }
+    if cfg.texture_detail != "default" {
+        cmd.env("LARP_TEXTURE_DETAIL", &cfg.texture_detail);
+    }
+    cmd.env("LARP_HEAP_AHEAD", if cfg.heap_ahead { "1" } else { "0" });
+    cmd.env("LARP_DESCRIPTOR_STRIPES", cfg.descriptor_stripes.to_string());
     let bin = root.join("bin");
     let shader_replace = bin.join("shader-replace");
     if shader_replace.exists() {
@@ -727,6 +741,19 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig) {
                     joined.push_str(&existing);
                 }
                 cmd.env("WINEDLLPATH", joined);
+            }
+        }
+    }
+    // Custom KEY=VAL overrides (applied last so power users can test any switch).
+    for line in cfg.custom_env.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            if !key.is_empty() {
+                cmd.env(key, v.trim());
             }
         }
     }
@@ -832,9 +859,15 @@ pub fn launch_game(cfg: AppConfig, running: RunningChild, tx: Sender<LogEntry>) 
     if cfg.stream_budget != "default" {
         args.extend(["--stream-budget".to_string(), cfg.stream_budget.clone()]);
     }
+    if cfg.card_budget_mb != "default" && !cfg.card_budget_mb.trim().is_empty() {
+        args.extend(["--card-budget".to_string(), cfg.card_budget_mb.trim().to_string()]);
+    }
     args.push("--".to_string());
     if !cfg.intro {
         args.push("-skipToIIS".to_string());
+    }
+    for tok in cfg.custom_args.split_whitespace() {
+        args.push(tok.to_string());
     }
 
     let mut cmd = if cfg!(target_os = "linux") {
@@ -907,6 +940,219 @@ pub fn stop_game(running: &RunningChild, tx: &Sender<LogEntry>) {
     if let Some(c) = slot.as_mut() {
         let _ = c.kill();
         push_log(tx, LogKind::Info, "Stopping the game.");
+    }
+}
+
+/// Returns per-bucket cache sizes under `<install_dir>/cache/`.
+pub fn cache_buckets(cfg: &AppConfig) -> Vec<(&'static str, PathBuf, u64)> {
+    let cache = cfg.install_dir.join("cache");
+    [
+        ("Translated Shaders", "shaders"),
+        ("Compiled Pipelines", "pipelines"),
+        ("VKD3D-Proton Cache", "vkd3d_cache"),
+        ("NVIDIA Shader Cache", "nv_cache"),
+        ("NGX / DLSS Cache", "ngx"),
+    ]
+    .into_iter()
+    .map(|(label, sub)| {
+        let p = cache.join(sub);
+        let bytes = dir_size_bytes(&p);
+        (label, p, bytes)
+    })
+    .collect()
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let mut total = 0;
+    if let Ok(rd) = std::fs::read_dir(path) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                total += dir_size_bytes(&p);
+            } else if let Ok(m) = e.metadata() {
+                total += m.len();
+            }
+        }
+    }
+    total
+}
+
+pub fn clear_cache_bucket(path: &Path) -> Result<(), String> {
+    if path.exists() {
+        std::fs::remove_dir_all(path).map_err(|e| format!("Remove {}: {e}", path.display()))?;
+        let _ = std::fs::create_dir_all(path);
+    }
+    Ok(())
+}
+
+/// Runs `larp.exe nvprofile` to ensure the NVIDIA 512 MiB shader heap driver profile is applied.
+pub fn run_nvprofile(cfg: AppConfig, tx: Sender<LogEntry>) {
+    let exe = cfg.larp_exe();
+    if !exe.exists() {
+        push_log(&tx, LogKind::Error, "Infinite runner is not installed yet.");
+        return;
+    }
+    let mut cmd = if cfg!(target_os = "linux") {
+        let mut c = Command::new(&cfg.linux.wine_binary);
+        c.arg(&exe);
+        c
+    } else {
+        let mut c = Command::new(&exe);
+        apply_no_window(&mut c);
+        c
+    };
+    cmd.arg("nvprofile");
+    match cmd.output() {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if !stdout.is_empty() {
+                push_log(&tx, LogKind::Setup, stdout);
+            }
+            if !stderr.is_empty() {
+                push_log(&tx, LogKind::Error, stderr);
+            }
+            if out.status.code() == Some(2) {
+                push_log(&tx, LogKind::Error, "NVIDIA profile update requires Administrator privileges.");
+            }
+        }
+        Err(e) => push_log(&tx, LogKind::Error, format!("Failed to run nvprofile: {e}")),
+    }
+}
+
+/// Exports a redacted diagnostic bundle `.zip` containing logs, settings, and launcher config.
+pub fn export_diagnostic_bundle(cfg: &AppConfig, dest: &Path) -> Result<usize, String> {
+    use std::io::Write;
+    let file = std::fs::File::create(dest).map_err(|e| format!("Create bundle: {e}"))?;
+    let mut zip = zip::ZipWriter::new(file);
+    let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let mut count = 0usize;
+
+    let mut add_file = |zip_name: &str, path: &Path| {
+        if path.is_file()
+            && let Ok(bytes) = std::fs::read(path)
+            && zip.start_file(zip_name, opts).is_ok()
+            && zip.write_all(&bytes).is_ok()
+        {
+            count += 1;
+        }
+    };
+
+    add_file("play.log", &cfg.install_dir.join("logs").join("play.log"));
+    add_file("stalls.log", &cfg.install_dir.join("data").join("stalls.log"));
+    add_file("options.ini", &cfg.install_dir.join("options.ini"));
+    add_file("VERSION.txt", &cfg.install_dir.join("VERSION"));
+    if let Some(tid) = crate::saves::discover_title_id(cfg) {
+        add_file(
+            &format!("{tid}-settings.ini"),
+            &cfg.install_dir.join("data").join(&tid).join("settings.ini"),
+        );
+    }
+
+    // Redacted launcher config (never leak github_token)
+    let mut redacted = cfg.clone();
+    if !redacted.github_token.is_empty() {
+        redacted.github_token = "<REDACTED>".to_string();
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&redacted)
+        && zip.start_file("launcher-config-redacted.json", opts).is_ok()
+        && zip.write_all(json.as_bytes()).is_ok()
+    {
+        count += 1;
+    }
+
+    zip.finish().map_err(|e| format!("Finalize bundle: {e}"))?;
+    Ok(count)
+}
+
+/// Downloads and installs the latest GE-Proton release (`GloriousEggroll/proton-ge-custom`)
+/// into `<install_dir>/proton/` on Linux, then sends the resolved `files/bin/wine` path on `done_tx`.
+pub fn download_ge_proton(
+    cfg: AppConfig,
+    tx: Sender<LogEntry>,
+    busy: Arc<AtomicBool>,
+    done_tx: Sender<String>,
+) {
+    if busy.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    struct Guard(Arc<AtomicBool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let _g = Guard(busy);
+
+    push_log(&tx, LogKind::Setup, "Checking latest GE-Proton release (GloriousEggroll/proton-ge-custom)...");
+    let tok = resolve_token(&cfg.github_token);
+    let Some(rel) = latest_release("GloriousEggroll/proton-ge-custom", tok.as_deref()) else {
+        push_log(&tx, LogKind::Error, "Could not fetch GE-Proton release info from GitHub.");
+        return;
+    };
+    let Some(asset) = rel
+        .assets
+        .iter()
+        .find(|a| a.name.ends_with(".tar.gz") && !a.name.ends_with(".sha512sum"))
+    else {
+        push_log(&tx, LogKind::Error, format!("No .tar.gz asset found in GE-Proton {}.", rel.tag_name));
+        return;
+    };
+
+    let proton_root = cfg.install_dir.join("proton");
+    if let Err(e) = std::fs::create_dir_all(&proton_root) {
+        push_log(&tx, LogKind::Error, format!("Create proton dir: {e}"));
+        return;
+    }
+    let tarball = proton_root.join(&asset.name);
+    push_log(&tx, LogKind::Setup, format!("Downloading {} ({})...", asset.name, rel.tag_name));
+    if let Err(e) = stream_download(&asset.browser_download_url, &tarball, tok.as_deref(), false, None, false, &tx) {
+        push_log(&tx, LogKind::Error, format!("GE-Proton download failed: {e}"));
+        let _ = std::fs::remove_file(&tarball);
+        return;
+    }
+
+    push_log(&tx, LogKind::Setup, format!("Extracting {}...", asset.name));
+    let status = Command::new("tar")
+        .args(["-xzf"])
+        .arg(&tarball)
+        .arg("-C")
+        .arg(&proton_root)
+        .status();
+    let _ = std::fs::remove_file(&tarball);
+    match status {
+        Ok(s) if s.success() => {}
+        Ok(s) => {
+            push_log(&tx, LogKind::Error, format!("tar extraction failed with exit code {s}."));
+            return;
+        }
+        Err(e) => {
+            push_log(&tx, LogKind::Error, format!("Could not run tar: {e}"));
+            return;
+        }
+    }
+
+    // Locate <proton_root>/<tag_or_dir>/files/bin/wine
+    let direct = proton_root.join(&rel.tag_name).join("files/bin/wine");
+    let wine_bin = if direct.exists() {
+        Some(direct)
+    } else {
+        std::fs::read_dir(&proton_root)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path().join("files/bin/wine"))
+            .find(|p| p.exists())
+    };
+
+    if let Some(bin) = wine_bin {
+        let bin_str = bin.to_string_lossy().into_owned();
+        let _ = std::fs::write(proton_root.join("VERSION"), &rel.tag_name);
+        push_log(&tx, LogKind::Setup, format!("Installed GE-Proton {} -> {bin_str}", rel.tag_name));
+        let _ = done_tx.send(bin_str);
+    } else {
+        push_log(&tx, LogKind::Error, "GE-Proton extracted, but files/bin/wine was not found.");
     }
 }
 

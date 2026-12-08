@@ -11,11 +11,14 @@ A fast, focused compatibility launcher written in Rust for **Linux** and **Windo
 
 - **One-click install & update:** Downloads the newest release archive (supporting public or private repos via `gh` CLI / token, plus local `.zip` install), unpacks it cleanly, checks for updates on startup, and supports optional auto-update.
 - **Play / Stop & profiles:** Launch with Profile X or Profile S, with play time, launch counter, and last-played tracking.
-- **Graphics (`options.ini`):** Frame-rate cap (30 / 40 / 60), output resolution, owned add-ons, streaming memory budget, and intro video toggle.
+- **Save Manager (Prebuilt Saves, Snapshots & Folder Links):** Inspect live `XGameSave` containers, 1-click **Quick Backup Now**, load from **11 curated prebuilt story & test saves** (automatically backs up your live save first!), create named snapshots with notes, Export/Import `.zip`, 1-click import from standalone `larp\data`, and direct clickable links to your live saves & backups folders.
+- **4K 60fps RT Rig Advisor & Clean Dropdown Tuning:** Auto-detects GPU/VRAM/CPU/RAM with 1-click **Auto-Tune for My PC**, curated 4K RT presets, all 12 Infinite resolutions (including ultrawides), Upscaler / Quality / Frame Generation / Reflex / Texture Detail, `LARP_HEAP_AHEAD`, 1024-stripe descriptor locking, `--card-budget`, and custom launch args/env overrides.
+- **Full-Bleed Wallpapers, Dynamic Material You (Monet) & Master OLED:** 4 built-in 1080p focal-framed wallpapers + custom image picker, real-time **Material You (Monet)** color extraction with 6 flavors (*Expressive*, *Vibrant*, *Tonal Spot*, *Fidelity*, *Fruit Salad*, *Neutral*), 22 curated themes, **Master OLED Black** pure `#000000` switch, pure-color toggle, animation toggle (0% idle GPU), and smooth multi-pass outer glow on hover.
+- **One-Click GE-Proton Downloader (Linux):** Automatically downloads and installs the latest **GE-Proton** (`GloriousEggroll/proton-ge-custom`) whenever Wine/Proton is missing.
 - **Controls (`bindings.ini`):** Enable/disable mouse & keyboard mapping and edit `bindings.ini` directly in the app.
 - **Setup checklist & release notes:** Verifies the game folder, runtime install state, update status, and Wine/Proton availability, and shows release notes on the home page.
-- **Virtualized live logs:** Smooth, crash-free log viewer under heavy compile/shader load, plus `play.log` written per session.
-- **Maintenance & themes:** One-click shader cache cleanup, log/data folder shortcuts, Dark/Light mode, and six subtle accent presets.
+- **Live Logs & Diagnostics:** Virtualized log viewer with live search, Copy Log, `stalls.log` shortcut, and one-click redacted Diagnostic Bundle (`.zip`) export.
+- **Interactive Cache Visualizer & Maintenance:** Visual stacked cache usage bar (`shaders`, `pipelines`, `vkd3d_cache`, `nv_cache`, `ngx`) with 1-click per-bucket cleanup and 1-click NVIDIA driver profile (`nvprofile`).
 
 ## Screenshots (Linux)
 
@@ -93,6 +96,11 @@ cargo install cargo-xwin
 rustup target add x86_64-pc-windows-msvc
 cargo xwin build --release --target x86_64-pc-windows-msvc
 ```
+
+## Credits
+
+- **AmericasLauncher** — inspiration for the launcher workflow and save-management feature set.
+- **[Infinite](https://github.com/SavageRekt/infinite)** (built on **CNF**, **LarpCity**, and **GimzzyLarp**) — the D3D12 compatibility runner powered by this launcher.
 
 ## License
 

@@ -5,8 +5,38 @@ use serde::{Deserialize, Serialize};
 use crate::theme::ThemeSettings;
 
 pub const LAUNCHER_REPO: &str = "SavageRekt/infinite-launcher";
-pub const RESOLUTIONS: [&str; 6] = ["default", "3840x2160", "2560x1440", "1920x1080", "1664x936", "1280x720"];
+pub const RESOLUTIONS: [&str; 12] = [
+    "default",
+    "3840x2160",
+    "2560x1440",
+    "1920x1080",
+    "3440x1440",
+    "5120x1440",
+    "5120x2160",
+    "3840x2400",
+    "2560x1600",
+    "2880x1800",
+    "1664x936",
+    "1280x720",
+];
 pub const FRAME_RATES: [u32; 3] = [30, 40, 60];
+pub const UPSCALERS: [&str; 4] = ["auto", "dlss", "fsr", "off"];
+pub const UPSCALER_SCALES: [&str; 6] = [
+    "default",
+    "native",
+    "quality",
+    "balanced",
+    "performance",
+    "ultra_performance",
+];
+pub const FRAME_GEN_MODES: [&str; 4] = ["off", "2x", "3x", "4x"];
+pub const REFLEX_MODES: [&str; 4] = ["default", "on", "boost", "off"];
+pub const TEXTURE_DETAILS: [(&str, &str); 4] = [
+    ("default", "Default (Full)"),
+    ("0", "Full (0)"),
+    ("1", "High (-1 mip)"),
+    ("2", "Medium (-2 mips)"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Profile {
@@ -98,12 +128,21 @@ pub struct AppConfig {
     pub profile: Profile,
     pub frame_rate: u32,
     pub resolution: String,
+    pub upscaler: String,
+    pub upscaler_scale: String,
+    pub frame_generation: String,
+    pub reflex: String,
+    pub texture_detail: String,
     pub stream_budget: String,
+    pub card_budget_mb: String,
+    pub heap_ahead: bool,
     pub descriptor_stripes: u8,
     pub licenses: Licenses,
     pub intro: bool,
     pub mouse_keyboard: bool,
     pub auto_update: bool,
+    pub custom_args: String,
+    pub custom_env: String,
     pub theme: ThemeSettings,
     pub linux: LinuxConfig,
 }
@@ -118,14 +157,97 @@ impl Default for AppConfig {
             profile: Profile::X,
             frame_rate: 60,
             resolution: "default".to_string(),
+            upscaler: "auto".to_string(),
+            upscaler_scale: "default".to_string(),
+            frame_generation: "off".to_string(),
+            reflex: "default".to_string(),
+            texture_detail: "default".to_string(),
             stream_budget: "default".to_string(),
-            descriptor_stripes: 0,
+            card_budget_mb: "default".to_string(),
+            heap_ahead: true,
+            descriptor_stripes: 1,
             licenses: Licenses::All,
             intro: false,
             mouse_keyboard: true,
             auto_update: false,
+            custom_args: String::new(),
+            custom_env: String::new(),
             theme: ThemeSettings::default(),
             linux: LinuxConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PerfPreset {
+    FourK60RtPerf,
+    FourK60RtQuality,
+    Qhd60Rt,
+    LowVramSafe,
+}
+
+impl PerfPreset {
+    pub const ALL: [Self; 4] = [
+        Self::FourK60RtPerf,
+        Self::FourK60RtQuality,
+        Self::Qhd60Rt,
+        Self::LowVramSafe,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FourK60RtPerf => "4K 60fps RT (DLSS Perf + FG 2x)",
+            Self::FourK60RtQuality => "4K 60fps Sharp (DLSS Quality + FG 2x)",
+            Self::Qhd60Rt => "1440p 60fps RT (DLSS Quality)",
+            Self::LowVramSafe => "Low-VRAM Safe Mode",
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn apply_preset(&mut self, preset: PerfPreset) {
+        self.profile = Profile::X;
+        self.frame_rate = 60;
+        self.heap_ahead = true;
+        self.descriptor_stripes = 1;
+        match preset {
+            PerfPreset::FourK60RtPerf => {
+                self.resolution = "3840x2160".into();
+                self.upscaler = "auto".into();
+                self.upscaler_scale = "performance".into();
+                self.frame_generation = "2x".into();
+                self.reflex = "boost".into();
+                self.texture_detail = "default".into();
+                self.stream_budget = "default".into();
+            }
+            PerfPreset::FourK60RtQuality => {
+                self.resolution = "3840x2160".into();
+                self.upscaler = "auto".into();
+                self.upscaler_scale = "quality".into();
+                self.frame_generation = "2x".into();
+                self.reflex = "boost".into();
+                self.texture_detail = "default".into();
+                self.stream_budget = "default".into();
+            }
+            PerfPreset::Qhd60Rt => {
+                self.resolution = "2560x1440".into();
+                self.upscaler = "auto".into();
+                self.upscaler_scale = "quality".into();
+                self.frame_generation = "off".into();
+                self.reflex = "on".into();
+                self.texture_detail = "default".into();
+                self.stream_budget = "default".into();
+            }
+            PerfPreset::LowVramSafe => {
+                self.resolution = "1920x1080".into();
+                self.upscaler = "auto".into();
+                self.upscaler_scale = "balanced".into();
+                self.frame_generation = "off".into();
+                self.reflex = "on".into();
+                self.texture_detail = "1".into();
+                self.stream_budget = "2000".into();
+                self.heap_ahead = false;
+            }
         }
     }
 }

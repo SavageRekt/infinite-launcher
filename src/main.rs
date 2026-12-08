@@ -2,6 +2,8 @@
 
 mod backend;
 mod config;
+mod saves;
+mod system;
 mod theme;
 mod ui;
 
@@ -13,6 +15,7 @@ fn main() -> eframe::Result<()> {
         "play" | "home" | "library" => Some(Tab::Play),
         "setup" => Some(Tab::Setup),
         "graphics" => Some(Tab::Graphics),
+        "saves" => Some(Tab::Saves),
         "controls" => Some(Tab::Controls),
         "logs" => Some(Tab::Logs),
         "settings" => Some(Tab::Settings),

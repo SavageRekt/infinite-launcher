@@ -1,6 +1,6 @@
 [package]
 name = "infinite-launcher"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2024"
 description = "Infinite Launcher: the one-stop launcher for the Infinite D3D12 layer on Linux and Windows"
 license = "GPL-3.0-or-later"
@@ -17,6 +17,7 @@ directories = "6.0"
 open = "5.3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 sha2 = "0.10"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
 [profile.release]
 opt-level = 3

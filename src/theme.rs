@@ -1,14 +1,26 @@
-use egui::{Color32, CornerRadius, Margin, Mesh, Pos2, Rect, Shape, Stroke, Visuals};
+use egui::{Color32, ColorImage, CornerRadius, Margin, Mesh, Pos2, Rect, Shape, Stroke, TextureHandle, TextureOptions, Visuals};
 use serde::{Deserialize, Serialize};
+
+pub const WP_ROOFTOP: &[u8] = include_bytes!("../assets/wallpapers/rooftop.jpg");
+pub const WP_LOCK_AND_LOAD: &[u8] = include_bytes!("../assets/wallpapers/lock_and_load.jpg");
+pub const WP_ROBBERY: &[u8] = include_bytes!("../assets/wallpapers/robbery.jpg");
+pub const WP_REAL_DIMEZ: &[u8] = include_bytes!("../assets/wallpapers/real_dimez.jpg");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AccentPreset {
+    ViceSunset,
+    OceanDrive,
+    GoldenCoast,
+    FlamingoNeon,
+    MidnightPalm,
+    CoralHorizon,
+    Synthwave84,
+    TokyoRain,
     SunsetDusk,
     SolarOrchid,
     CyberPlum,
     Emerald,
     Oceanic,
-    Graphite,
     Crimson,
     Amethyst,
     AmberGold,
@@ -17,10 +29,19 @@ pub enum AccentPreset {
     CyberLime,
     RoseGold,
     Oled,
+    Graphite,
 }
 
 impl AccentPreset {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 22] = [
+        Self::ViceSunset,
+        Self::OceanDrive,
+        Self::GoldenCoast,
+        Self::FlamingoNeon,
+        Self::MidnightPalm,
+        Self::CoralHorizon,
+        Self::Synthwave84,
+        Self::TokyoRain,
         Self::SunsetDusk,
         Self::SolarOrchid,
         Self::CyberPlum,
@@ -39,6 +60,14 @@ impl AccentPreset {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::ViceSunset => "Vice Sunset",
+            Self::OceanDrive => "Ocean Drive",
+            Self::GoldenCoast => "Golden Coast",
+            Self::FlamingoNeon => "Flamingo Neon",
+            Self::MidnightPalm => "Midnight Palm",
+            Self::CoralHorizon => "Coral Horizon",
+            Self::Synthwave84 => "Synthwave '84",
+            Self::TokyoRain => "Tokyo Rain",
             Self::SunsetDusk => "Sunset Dusk",
             Self::SolarOrchid => "Solar Orchid",
             Self::CyberPlum => "Cyber Plum",
@@ -51,13 +80,21 @@ impl AccentPreset {
             Self::Aurora => "Aurora",
             Self::CyberLime => "Cyber Lime",
             Self::RoseGold => "Rose Gold",
-            Self::Oled => "OLED",
+            Self::Oled => "OLED Monochrome",
             Self::Graphite => "Graphite",
         }
     }
 
     pub fn swatch(self) -> (Color32, Color32) {
         match self {
+            Self::ViceSunset => (Color32::from_rgb(255, 77, 141), Color32::from_rgb(255, 154, 60)),
+            Self::OceanDrive => (Color32::from_rgb(255, 46, 151), Color32::from_rgb(0, 229, 255)),
+            Self::GoldenCoast => (Color32::from_rgb(255, 179, 71), Color32::from_rgb(168, 85, 247)),
+            Self::FlamingoNeon => (Color32::from_rgb(255, 107, 157), Color32::from_rgb(45, 212, 191)),
+            Self::MidnightPalm => (Color32::from_rgb(147, 51, 234), Color32::from_rgb(244, 63, 94)),
+            Self::CoralHorizon => (Color32::from_rgb(255, 107, 107), Color32::from_rgb(251, 191, 36)),
+            Self::Synthwave84 => (Color32::from_rgb(192, 38, 211), Color32::from_rgb(34, 211, 238)),
+            Self::TokyoRain => (Color32::from_rgb(251, 113, 133), Color32::from_rgb(99, 102, 241)),
             Self::SunsetDusk => (Color32::from_rgb(255, 122, 47), Color32::from_rgb(155, 77, 255)),
             Self::SolarOrchid => (Color32::from_rgb(255, 152, 67), Color32::from_rgb(214, 93, 177)),
             Self::CyberPlum => (Color32::from_rgb(186, 104, 255), Color32::from_rgb(255, 138, 76)),
@@ -77,13 +114,104 @@ impl AccentPreset {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WallpaperPreset {
+    Rooftop,
+    LockAndLoad,
+    Robbery,
+    RealDimez,
+    Custom,
+}
+
+impl WallpaperPreset {
+    pub const ALL: [Self; 5] = [
+        Self::Rooftop,
+        Self::LockAndLoad,
+        Self::Robbery,
+        Self::RealDimez,
+        Self::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rooftop => "Rooftop Sunset",
+            Self::LockAndLoad => "Lock & Load",
+            Self::Robbery => "Night Heist",
+            Self::RealDimez => "Real Dimez",
+            Self::Custom => "Custom Image...",
+        }
+    }
+
+    pub fn embedded_bytes(self) -> Option<&'static [u8]> {
+        match self {
+            Self::Rooftop => Some(WP_ROOFTOP),
+            Self::LockAndLoad => Some(WP_LOCK_AND_LOAD),
+            Self::Robbery => Some(WP_ROBBERY),
+            Self::RealDimez => Some(WP_REAL_DIMEZ),
+            Self::Custom => None,
+        }
+    }
+
+    /// Exact subject focal point `(fx, fy)` in normalized `[0, 1]` image coordinates
+    /// so the people are always centered in the viewport and never cut off at any window size.
+    pub fn focal_point(self) -> (f32, f32) {
+        match self {
+            Self::Rooftop => (0.64, 0.36),
+            Self::LockAndLoad => (0.35, 0.38),
+            Self::Robbery => (0.60, 0.38),
+            Self::RealDimez => (0.50, 0.38),
+            Self::Custom => (0.50, 0.38),
+        }
+    }
+}
+
+/// Material You / Monet dynamic color generation flavor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MonetFlavor {
+    Expressive,
+    Vibrant,
+    TonalSpot,
+    Fidelity,
+    FruitSalad,
+    Neutral,
+}
+
+impl MonetFlavor {
+    pub const ALL: [Self; 6] = [
+        Self::Expressive,
+        Self::Vibrant,
+        Self::TonalSpot,
+        Self::Fidelity,
+        Self::FruitSalad,
+        Self::Neutral,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Expressive => "Expressive (Material 3)",
+            Self::Vibrant => "Vibrant",
+            Self::TonalSpot => "Tonal Spot (Classic)",
+            Self::Fidelity => "Fidelity (True Wallpaper)",
+            Self::FruitSalad => "Fruit Salad (Playful)",
+            Self::Neutral => "Neutral (Refined)",
+        }
+    }
+}
+
+/// Extracted dominant wallpaper seed `(primary_hue, primary_sat, secondary_hue)`.
+#[derive(Debug, Clone, Copy)]
+pub struct MonetSeed {
+    pub primary_hue: f32,
+    pub primary_sat: f32,
+    pub secondary_hue: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GradientLevel {
     Subtle,
     Balanced,
     Vivid,
 }
 
-#[allow(dead_code)]
 impl GradientLevel {
     pub const ALL: [Self; 3] = [Self::Subtle, Self::Balanced, Self::Vivid];
 
@@ -97,9 +225,9 @@ impl GradientLevel {
 
     pub fn mix(self) -> f32 {
         match self {
-            Self::Subtle => 0.10,
-            Self::Balanced => 0.22,
-            Self::Vivid => 0.38,
+            Self::Subtle => 0.65,
+            Self::Balanced => 1.0,
+            Self::Vivid => 1.45,
         }
     }
 }
@@ -109,21 +237,34 @@ impl GradientLevel {
 pub struct ThemeSettings {
     pub preset: AccentPreset,
     pub dark_mode: bool,
-    /// Pure-black surfaces for OLED panels (dark mode only).
     pub oled: bool,
+    pub wallpaper_preset: WallpaperPreset,
+    pub custom_wallpaper: String,
+    pub wallpaper_dim: f32,
     pub gradient_level: GradientLevel,
-    /// Slow drifting accent glow behind the pages.
-    pub ambient: bool,
+    /// Toggle wallpaper image on/off (off = pure color theme).
+    pub wallpaper: bool,
+    /// Toggle Material You / Monet dynamic colors extracted from the active wallpaper.
+    pub monet_enabled: bool,
+    pub monet_flavor: MonetFlavor,
+    /// Toggle UI animations on/off.
+    pub animations: bool,
 }
 
 impl Default for ThemeSettings {
     fn default() -> Self {
         Self {
-            preset: AccentPreset::SunsetDusk,
+            preset: AccentPreset::ViceSunset,
             dark_mode: true,
             oled: false,
-            gradient_level: GradientLevel::Subtle,
-            ambient: false,
+            wallpaper_preset: WallpaperPreset::Rooftop,
+            custom_wallpaper: String::new(),
+            wallpaper_dim: 0.56,
+            gradient_level: GradientLevel::Balanced,
+            wallpaper: true,
+            monet_enabled: true,
+            monet_flavor: MonetFlavor::Expressive,
+            animations: true,
         }
     }
 }
@@ -131,11 +272,8 @@ impl Default for ThemeSettings {
 #[derive(Debug, Clone, Copy)]
 #[allow(dead_code)]
 pub struct Palette {
-    /// Outer window / sidebar background.
     pub window: Color32,
-    /// Rounded main content panel.
     pub panel: Color32,
-    /// Cards on the panel.
     pub card: Color32,
     pub card_hi: Color32,
     pub text: Color32,
@@ -151,49 +289,235 @@ pub struct Palette {
     pub danger: Color32,
 }
 
+fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let rf = r as f32 / 255.0;
+    let gf = g as f32 / 255.0;
+    let bf = b as f32 / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let l = (max + min) * 0.5;
+    let d = max - min;
+    if d < 1e-5 {
+        return (0.0, 0.0, l);
+    }
+    let s = d / (1.0 - (2.0 * l - 1.0).abs()).max(1e-5);
+    let mut h = if (max - rf).abs() < 1e-5 {
+        ((gf - bf) / d) % 6.0
+    } else if (max - gf).abs() < 1e-5 {
+        (bf - rf) / d + 2.0
+    } else {
+        (rf - gf) / d + 4.0
+    };
+    h *= 60.0;
+    if h < 0.0 {
+        h += 360.0;
+    }
+    (h, s.clamp(0.0, 1.0), l.clamp(0.0, 1.0))
+}
+
+fn hsl_to_rgb(h: f32, s: f32, l: f32) -> Color32 {
+    let h = ((h % 360.0) + 360.0) % 360.0;
+    let s = s.clamp(0.0, 1.0);
+    let l = l.clamp(0.0, 1.0);
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = l - c * 0.5;
+    let (r, g, b) = match h as u32 {
+        0..=59 => (c, x, 0.0),
+        60..=119 => (x, c, 0.0),
+        120..=179 => (0.0, c, x),
+        180..=239 => (0.0, x, c),
+        240..=299 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    Color32::from_rgb(
+        ((r + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((g + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((b + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+/// Extracts dominant primary & secondary hues from RGBA pixel data (Material You / Monet scorer).
+pub fn extract_monet_seed_rgba(rgba: &[u8], width: usize, height: usize) -> MonetSeed {
+    let mut bins = [0.0_f32; 36];
+    let mut sat_sum = [0.0_f32; 36];
+    let total_px = width * height;
+    let step = (total_px / 2400).max(1);
+
+    let mut idx = 0;
+    while idx < total_px {
+        let base = idx * 4;
+        if base + 2 < rgba.len() {
+            let (h, s, l) = rgb_to_hsl(rgba[base], rgba[base + 1], rgba[base + 2]);
+            if s > 0.18 && (0.14..=0.86).contains(&l) {
+                let lum_weight = 1.0 - (2.0 * l - 1.0).powi(2);
+                let score = s.powf(1.5) * lum_weight;
+                let bin = ((h / 10.0) as usize).min(35);
+                bins[bin] += score;
+                sat_sum[bin] += s * score;
+            }
+        }
+        idx += step;
+    }
+
+    // Smooth adjacent bins slightly so peak hue is stable
+    let mut smoothed = [0.0_f32; 36];
+    for i in 0..36 {
+        let prev = (i + 35) % 36;
+        let next = (i + 1) % 36;
+        smoothed[i] = bins[prev] * 0.25 + bins[i] * 0.5 + bins[next] * 0.25;
+    }
+
+    let primary_bin = smoothed
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map_or(33, |(i, _)| i);
+    let primary_hue = primary_bin as f32 * 10.0 + 5.0;
+    let primary_sat = if bins[primary_bin] > 0.01 {
+        (sat_sum[primary_bin] / bins[primary_bin]).clamp(0.35, 0.95)
+    } else {
+        0.78
+    };
+
+    // Pick a secondary hue at least 50 degrees away from primary
+    let secondary_bin = smoothed
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| {
+            let dist = ((*i as isize - primary_bin as isize).abs()).min(36 - (*i as isize - primary_bin as isize).abs());
+            dist >= 5
+        })
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map_or((primary_bin + 12) % 36, |(i, _)| i);
+    let secondary_hue = secondary_bin as f32 * 10.0 + 5.0;
+
+    MonetSeed { primary_hue, primary_sat, secondary_hue }
+}
+
+/// Generates `(accent_a, accent_b, surface_tint)` from a `MonetSeed` according to the chosen `MonetFlavor`.
+pub fn monet_colors(seed: MonetSeed, flavor: MonetFlavor, dark: bool) -> (Color32, Color32, Color32) {
+    let h1 = seed.primary_hue;
+    let h2 = seed.secondary_hue;
+    let l_hi = if dark { 0.64 } else { 0.44 };
+    let l_sec = if dark { 0.62 } else { 0.46 };
+
+    match flavor {
+        MonetFlavor::Expressive => {
+            // Material 3 Expressive: high chroma primary + bold hue-shifted triadic secondary
+            let a = hsl_to_rgb((h1 + 8.0) % 360.0, 0.90, l_hi);
+            let b = hsl_to_rgb((h2 + 30.0) % 360.0, 0.88, l_sec);
+            let surf = hsl_to_rgb((h1 + 18.0) % 360.0, 0.48, if dark { 0.24 } else { 0.82 });
+            (a, b, surf)
+        }
+        MonetFlavor::Vibrant => {
+            let a = hsl_to_rgb(h1, 0.95, l_hi);
+            let b = hsl_to_rgb((h1 + 150.0) % 360.0, 0.90, l_sec);
+            let surf = hsl_to_rgb(h1, 0.40, if dark { 0.22 } else { 0.84 });
+            (a, b, surf)
+        }
+        MonetFlavor::TonalSpot => {
+            let a = hsl_to_rgb(h1, 0.72, l_hi);
+            let b = hsl_to_rgb((h1 + 42.0) % 360.0, 0.64, l_sec);
+            let surf = hsl_to_rgb(h1, 0.26, if dark { 0.20 } else { 0.86 });
+            (a, b, surf)
+        }
+        MonetFlavor::Fidelity => {
+            let a = hsl_to_rgb(h1, seed.primary_sat, l_hi);
+            let b = hsl_to_rgb(h2, seed.primary_sat.max(0.55), l_sec);
+            let surf = hsl_to_rgb(h1, (seed.primary_sat * 0.45).clamp(0.18, 0.45), if dark { 0.22 } else { 0.85 });
+            (a, b, surf)
+        }
+        MonetFlavor::FruitSalad => {
+            let a = hsl_to_rgb((h1 + 50.0) % 360.0, 0.88, l_hi);
+            let b = hsl_to_rgb((h1 + 310.0) % 360.0, 0.84, l_sec);
+            let surf = hsl_to_rgb((h1 + 25.0) % 360.0, 0.36, if dark { 0.22 } else { 0.85 });
+            (a, b, surf)
+        }
+        MonetFlavor::Neutral => {
+            let a = hsl_to_rgb(h1, 0.28, if dark { 0.72 } else { 0.38 });
+            let b = hsl_to_rgb(h2, 0.24, if dark { 0.66 } else { 0.42 });
+            let surf = hsl_to_rgb(h1, 0.12, if dark { 0.18 } else { 0.88 });
+            (a, b, surf)
+        }
+    }
+}
+
 impl Palette {
-    pub fn from_settings(s: &ThemeSettings) -> Self {
-        let (accent_a, accent_b) = s.preset.swatch();
+    pub fn from_settings(s: &ThemeSettings, monet: Option<MonetSeed>) -> Self {
+        let use_monet = s.monet_enabled && monet.is_some();
+        let (accent_a, accent_b, surface_tint) = if let Some(seed) = monet.filter(|_| use_monet) {
+            monet_colors(seed, s.monet_flavor, s.dark_mode)
+        } else {
+            let (a, b) = s.preset.swatch();
+            (a, b, lerp_color(a, b, 0.35))
+        };
         let mix = s.gradient_level.mix();
-        let neutral = matches!(s.preset, AccentPreset::Graphite | AccentPreset::Oled);
-        let surface_tint = lerp_color(accent_a, accent_b, 0.35);
+        let neutral = !use_monet && matches!(s.preset, AccentPreset::Graphite | AccentPreset::Oled);
         let luminance = |c: Color32| 0.299 * (c.r() as f32) + 0.587 * (c.g() as f32) + 0.114 * (c.b() as f32);
+        let glass = s.dark_mode && s.wallpaper && !s.oled;
+        // Richer color-only surfaces when wallpaper is off
+        let tint_boost = if s.wallpaper { 1.0 } else { 1.8 };
+
+        if s.oled {
+            // Master OLED Black: true #000000 background, zero wallpaper/haze, ultra-clean dark cards.
+            let primary_fill = if neutral { Color32::from_rgb(245, 245, 248) } else { accent_a };
+            let primary_text = if luminance(primary_fill) > 155.0 {
+                Color32::from_rgb(12, 12, 16)
+            } else {
+                Color32::WHITE
+            };
+            return Self {
+                window: Color32::BLACK,
+                panel: Color32::BLACK,
+                card: Color32::from_rgb(9, 9, 12),
+                card_hi: Color32::from_rgb(18, 18, 22),
+                text: Color32::from_rgb(248, 248, 252),
+                muted: Color32::from_rgb(148, 148, 160),
+                outline: if neutral {
+                    Color32::from_rgb(38, 38, 44)
+                } else {
+                    lerp_color(Color32::from_rgb(34, 34, 40), accent_a, 0.28)
+                },
+                accent_a,
+                accent_b,
+                mix: 0.55,
+                primary_fill,
+                primary_text,
+                success: Color32::from_rgb(74, 222, 128),
+                warning: Color32::from_rgb(251, 191, 36),
+                danger: Color32::from_rgb(248, 113, 113),
+            };
+        }
 
         if s.dark_mode {
-            let (window, panel, card, card_hi, outline, muted, primary_fill) = if s.oled {
-                let tint = if neutral { Color32::from_rgb(120, 120, 128) } else { surface_tint };
+            let (window, panel, mut card, mut card_hi, outline, muted, primary_fill) = if neutral {
                 (
-                    Color32::BLACK,
-                    lerp_color(Color32::from_rgb(4, 4, 5), tint, 0.04),
-                    lerp_color(Color32::from_rgb(13, 13, 15), tint, 0.08),
-                    lerp_color(Color32::from_rgb(28, 28, 32), tint, 0.14),
-                    lerp_color(Color32::from_rgb(38, 38, 44), accent_a, if neutral { 0.0 } else { 0.28 }),
-                    Color32::from_rgb(152, 152, 160),
-                    if neutral { Color32::from_rgb(245, 245, 248) } else { accent_a },
-                )
-            } else if neutral {
-                (
-                    Color32::from_rgb(28, 28, 30),
-                    Color32::from_rgb(20, 20, 22),
-                    Color32::from_rgb(38, 38, 41),
-                    Color32::from_rgb(56, 56, 60),
-                    Color32::from_rgb(72, 72, 78),
+                    Color32::from_rgb(18, 18, 22),
+                    Color32::from_rgb(12, 12, 15),
+                    Color32::from_rgb(24, 24, 28),
+                    Color32::from_rgb(40, 40, 46),
+                    Color32::from_rgb(66, 66, 74),
                     Color32::from_rgb(168, 168, 174),
                     Color32::from_rgb(245, 245, 248),
                 )
             } else {
                 (
-                    lerp_color(Color32::from_rgb(20, 20, 24), surface_tint, 0.05),
-                    lerp_color(Color32::from_rgb(14, 14, 18), surface_tint, 0.03),
-                    lerp_color(Color32::from_rgb(28, 28, 34), surface_tint, 0.06),
-                    lerp_color(Color32::from_rgb(44, 44, 52), surface_tint, 0.09),
-                    lerp_color(Color32::from_rgb(60, 60, 68), accent_a, 0.32),
-                    lerp_color(Color32::from_rgb(166, 166, 176), accent_b, 0.18),
+                    lerp_color(Color32::from_rgb(12, 11, 18), surface_tint, 0.12 * tint_boost),
+                    lerp_color(Color32::from_rgb(10, 9, 16), surface_tint, 0.09 * tint_boost),
+                    lerp_color(Color32::from_rgb(20, 18, 28), surface_tint, 0.12 * tint_boost),
+                    lerp_color(Color32::from_rgb(34, 30, 46), surface_tint, 0.16 * tint_boost),
+                    lerp_color(Color32::from_rgb(56, 52, 72), accent_a, 0.36),
+                    lerp_color(Color32::from_rgb(176, 172, 192), accent_b, 0.14),
                     accent_a,
                 )
             };
+            if glass {
+                card = Color32::from_rgba_unmultiplied(card.r(), card.g(), card.b(), 196);
+                card_hi = Color32::from_rgba_unmultiplied(card_hi.r(), card_hi.g(), card_hi.b(), 212);
+            }
             let primary_text = if luminance(primary_fill) > 155.0 {
-                Color32::from_rgb(18, 18, 22)
+                Color32::from_rgb(16, 16, 20)
             } else {
                 Color32::WHITE
             };
@@ -202,7 +526,7 @@ impl Palette {
                 panel,
                 card,
                 card_hi,
-                text: Color32::from_rgb(244, 244, 248),
+                text: Color32::from_rgb(248, 247, 252),
                 muted,
                 outline,
                 accent_a,
@@ -215,7 +539,7 @@ impl Palette {
                 danger: Color32::from_rgb(248, 113, 113),
             }
         } else {
-            let (window, panel, card, card_hi, outline, muted, primary_fill) = if neutral {
+            let (window, panel, mut card, mut card_hi, outline, muted, primary_fill) = if neutral {
                 (
                     Color32::from_rgb(232, 232, 234),
                     Color32::from_rgb(248, 248, 249),
@@ -227,15 +551,19 @@ impl Palette {
                 )
             } else {
                 (
-                    lerp_color(Color32::from_rgb(230, 232, 236), surface_tint, 0.18),
-                    lerp_color(Color32::from_rgb(248, 249, 251), surface_tint, 0.08),
-                    lerp_color(Color32::from_rgb(236, 238, 242), surface_tint, 0.14),
-                    lerp_color(Color32::from_rgb(218, 222, 228), surface_tint, 0.20),
-                    lerp_color(Color32::from_rgb(200, 204, 212), accent_a, 0.30),
-                    lerp_color(Color32::from_rgb(92, 94, 104), accent_b, 0.16),
-                    lerp_color(accent_a, Color32::from_rgb(20, 20, 24), 0.18),
+                    lerp_color(Color32::from_rgb(232, 230, 238), surface_tint, 0.18 * tint_boost),
+                    lerp_color(Color32::from_rgb(249, 248, 252), surface_tint, 0.10 * tint_boost),
+                    lerp_color(Color32::from_rgb(244, 242, 248), surface_tint, 0.12 * tint_boost),
+                    lerp_color(Color32::from_rgb(226, 222, 236), surface_tint, 0.18 * tint_boost),
+                    lerp_color(Color32::from_rgb(200, 196, 214), accent_a, 0.30),
+                    lerp_color(Color32::from_rgb(86, 84, 100), accent_b, 0.14),
+                    lerp_color(accent_a, Color32::from_rgb(20, 20, 24), 0.16),
                 )
             };
+            if s.wallpaper {
+                card = Color32::from_rgba_unmultiplied(card.r(), card.g(), card.b(), 224);
+                card_hi = Color32::from_rgba_unmultiplied(card_hi.r(), card_hi.g(), card_hi.b(), 234);
+            }
             let primary_text = if luminance(primary_fill) > 165.0 {
                 Color32::from_rgb(18, 18, 22)
             } else {
@@ -246,7 +574,7 @@ impl Palette {
                 panel,
                 card,
                 card_hi,
-                text: Color32::from_rgb(22, 22, 26),
+                text: Color32::from_rgb(20, 18, 26),
                 muted,
                 outline,
                 accent_a,
@@ -263,66 +591,163 @@ impl Palette {
 
     pub fn apply(&self, ctx: &egui::Context, dark: bool) {
         let mut v = if dark { Visuals::dark() } else { Visuals::light() };
-        v.panel_fill = self.panel;
+        v.panel_fill = self.window;
         v.window_fill = self.panel;
-        v.extreme_bg_color = self.panel;
         v.faint_bg_color = self.card;
+        v.extreme_bg_color = if dark { Color32::from_rgb(10, 9, 16) } else { Color32::WHITE };
+        v.override_text_color = Some(self.text);
+        v.window_corner_radius = CornerRadius::same(16);
+        v.menu_corner_radius = CornerRadius::same(14);
+        v.selection.bg_fill = Color32::from_rgba_unmultiplied(self.accent_a.r(), self.accent_a.g(), self.accent_a.b(), 64);
+        v.selection.stroke = Stroke::new(1.0_f32, self.accent_a);
         v.widgets.noninteractive.bg_fill = self.card;
-        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, self.text);
-        v.widgets.noninteractive.bg_stroke = Stroke::NONE;
+        v.widgets.noninteractive.weak_bg_fill = self.card;
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, self.outline);
+        v.widgets.noninteractive.corner_radius = CornerRadius::same(12);
         v.widgets.inactive.bg_fill = self.card_hi;
         v.widgets.inactive.weak_bg_fill = self.card_hi;
-        v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, self.text);
-        v.widgets.inactive.bg_stroke = Stroke::NONE;
-        v.widgets.hovered.bg_fill = lerp_color(self.card_hi, self.accent_a, 0.18);
-        v.widgets.hovered.weak_bg_fill = lerp_color(self.card_hi, self.accent_a, 0.18);
-        v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, self.text);
-        v.widgets.hovered.bg_stroke = Stroke::NONE;
-        v.widgets.active.bg_fill = lerp_color(self.card_hi, self.accent_a, 0.3);
-        v.widgets.active.weak_bg_fill = lerp_color(self.card_hi, self.accent_a, 0.3);
-        v.widgets.active.fg_stroke = Stroke::new(1.0_f32, self.text);
-        v.selection.bg_fill = lerp_color(self.card_hi, self.accent_a, 0.45);
-        v.selection.stroke = Stroke::new(1.0_f32, self.text);
-        v.window_corner_radius = CornerRadius::same(20);
-        for w in [
-            &mut v.widgets.noninteractive,
-            &mut v.widgets.inactive,
-            &mut v.widgets.hovered,
-            &mut v.widgets.active,
-        ] {
-            w.corner_radius = CornerRadius::same(18);
-        }
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, self.outline);
+        v.widgets.inactive.corner_radius = CornerRadius::same(12);
+        v.widgets.hovered.bg_fill = lerp_color(self.card_hi, self.accent_a, 0.24);
+        v.widgets.hovered.weak_bg_fill = lerp_color(self.card_hi, self.accent_a, 0.24);
+        v.widgets.hovered.bg_stroke = Stroke::new(1.2_f32, self.accent_a);
+        v.widgets.hovered.corner_radius = CornerRadius::same(12);
+        v.widgets.active.bg_fill = lerp_color(self.card_hi, self.accent_a, 0.36);
+        v.widgets.active.bg_stroke = Stroke::new(1.5_f32, self.accent_a);
+        v.widgets.active.corner_radius = CornerRadius::same(12);
+        v.widgets.open.bg_fill = self.card_hi;
+        v.widgets.open.bg_stroke = Stroke::new(1.2_f32, self.accent_a);
+        v.widgets.open.corner_radius = CornerRadius::same(12);
         ctx.set_visuals(v);
 
-        let mut style = (*ctx.style()).clone();
-        style.spacing.item_spacing = egui::vec2(10.0, 10.0);
-        style.spacing.button_padding = egui::vec2(18.0, 8.0);
-        style.spacing.window_margin = Margin::same(16);
-        ctx.set_style(style);
+        let mut s = (*ctx.style()).clone();
+        s.spacing.item_spacing = egui::vec2(10.0, 10.0);
+        s.spacing.button_padding = egui::vec2(14.0, 8.0);
+        s.spacing.window_margin = Margin::same(14);
+        s.spacing.combo_width = 210.0;
+        ctx.set_style(s);
     }
 }
 
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
-    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
-    Color32::from_rgba_unmultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
+    Color32::from_rgb(
+        (a.r() as f32 + (b.r() as f32 - a.r() as f32) * t) as u8,
+        (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t) as u8,
+        (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t) as u8,
+    )
 }
 
-/// Horizontal gradient strip.
 pub fn gradient_h(painter: &egui::Painter, rect: Rect, left: Color32, right: Color32) {
     let mut mesh = Mesh::default();
-    let steps = 24;
-    for i in 0..=steps {
-        let t = i as f32 / steps as f32;
-        let x = rect.left() + rect.width() * t;
-        let c = lerp_color(left, right, t);
-        mesh.colored_vertex(Pos2::new(x, rect.top()), c);
-        mesh.colored_vertex(Pos2::new(x, rect.bottom()), c);
+    let white = egui::epaint::WHITE_UV;
+    mesh.colored_vertex(rect.left_top(), left);
+    mesh.colored_vertex(rect.right_top(), right);
+    mesh.colored_vertex(rect.right_bottom(), right);
+    mesh.colored_vertex(rect.left_bottom(), left);
+    for v in &mut mesh.vertices {
+        v.uv = white;
     }
-    for i in 0..steps {
-        let k = (i * 2) as u32;
-        mesh.add_triangle(k, k + 1, k + 2);
-        mesh.add_triangle(k + 1, k + 3, k + 2);
-    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
     painter.add(Shape::mesh(mesh));
+}
+
+pub fn gradient_v(painter: &egui::Painter, rect: Rect, top: Color32, bottom: Color32) {
+    let mut mesh = Mesh::default();
+    let white = egui::epaint::WHITE_UV;
+    mesh.colored_vertex(rect.left_top(), top);
+    mesh.colored_vertex(rect.right_top(), top);
+    mesh.colored_vertex(rect.right_bottom(), bottom);
+    mesh.colored_vertex(rect.left_bottom(), bottom);
+    for v in &mut mesh.vertices {
+        v.uv = white;
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Real multi-pass outer glow (like CSS `box-shadow: 0 0 22px rgba(col, alpha)`).
+pub fn draw_outer_glow(painter: &egui::Painter, rect: Rect, radius: u8, col: Color32, strength: f32) {
+    if strength <= 0.01 {
+        return;
+    }
+    let layers: [(f32, f32); 5] = [
+        (12.0, 0.045),
+        (8.5, 0.08),
+        (5.5, 0.13),
+        (3.0, 0.19),
+        (1.2, 0.26),
+    ];
+    for (expand, base_a) in layers {
+        let a = (base_a * strength * 255.0).clamp(0.0, 255.0) as u8;
+        if a > 0 {
+            let r = radius.saturating_add(expand.round() as u8);
+            painter.rect_filled(
+                rect.expand(expand),
+                CornerRadius::same(r),
+                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), a),
+            );
+        }
+    }
+}
+
+/// Decodes JPEG/PNG bytes into a GPU-resident `egui::TextureHandle` AND extracts its Material You `MonetSeed`.
+pub fn load_wallpaper_and_seed(ctx: &egui::Context, key: &str, bytes: &[u8]) -> Option<(TextureHandle, MonetSeed)> {
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let raw = img.as_raw();
+    let seed = extract_monet_seed_rgba(raw, w, h);
+    let color_img = ColorImage::from_rgba_unmultiplied([w, h], raw);
+    let tex = ctx.load_texture(key, color_img, TextureOptions::LINEAR);
+    Some((tex, seed))
+}
+
+/// Draws a full-bleed aspect-fill (`cover`) wallpaper across the entire window `rect`,
+/// anchored to the wallpaper's subject `focal_point` `(fx, fy)` so the people are centered
+/// in the app and NEVER cut off at any window aspect ratio.
+pub fn paint_wallpaper(p: &egui::Painter, rect: Rect, tex: &TextureHandle, settings: &ThemeSettings) {
+    let tex_size = tex.size_vec2();
+    if tex_size.x <= 1.0 || tex_size.y <= 1.0 || rect.width() <= 1.0 || rect.height() <= 1.0 {
+        return;
+    }
+    let (fx, fy) = settings.wallpaper_preset.focal_point();
+    let rect_aspect = rect.width() / rect.height();
+    let tex_aspect = tex_size.x / tex_size.y;
+    let uv = if rect_aspect > tex_aspect {
+        // Window is wider than 16:9: center visible vertical slice on `fy` (clamped inside image)
+        let visible_h = tex_aspect / rect_aspect;
+        let top = (fy - visible_h * 0.5).clamp(0.0, 1.0 - visible_h);
+        Rect::from_min_max(Pos2::new(0.0, top), Pos2::new(1.0, top + visible_h))
+    } else {
+        // Window is taller/narrower than 16:9: center visible horizontal slice on `fx` (clamped inside image)
+        let visible_w = rect_aspect / tex_aspect;
+        let left = (fx - visible_w * 0.5).clamp(0.0, 1.0 - visible_w);
+        Rect::from_min_max(Pos2::new(left, 0.0), Pos2::new(left + visible_w, 1.0))
+    };
+
+    p.image(tex.id(), rect, uv, Color32::WHITE);
+
+    // Smooth vertical cinematic scrim so text/cards pop cleanly without muddying the art
+    let dim = settings.wallpaper_dim.clamp(0.20, 0.88);
+    if settings.dark_mode {
+        let top_a = ((dim * 0.55) * 255.0) as u8;
+        let bot_a = ((dim * 1.10).min(0.88) * 255.0) as u8;
+        gradient_v(
+            p,
+            rect,
+            Color32::from_rgba_unmultiplied(8, 7, 14, top_a),
+            Color32::from_rgba_unmultiplied(8, 7, 14, bot_a),
+        );
+    } else {
+        let top_a = ((dim * 0.58) * 255.0) as u8;
+        let bot_a = ((dim * 1.00).min(0.85) * 255.0) as u8;
+        gradient_v(
+            p,
+            rect,
+            Color32::from_rgba_unmultiplied(248, 247, 252, top_a),
+            Color32::from_rgba_unmultiplied(245, 244, 250, bot_a),
+        );
+    }
 }

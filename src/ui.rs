@@ -10,20 +10,29 @@ use egui::{
 };
 
 use crate::backend::{self, LogEntry, LogKind, ReleaseInfo, RunningChild, Stats};
-use crate::config::{AppConfig, FRAME_RATES, Licenses, Profile, RESOLUTIONS};
-use crate::theme::{AccentPreset, Palette, gradient_h, lerp_color};
+use crate::config::{
+    AppConfig, FRAME_GEN_MODES, FRAME_RATES, Licenses, PerfPreset, Profile, REFLEX_MODES, RESOLUTIONS,
+    TEXTURE_DETAILS, UPSCALER_SCALES, UPSCALERS,
+};
+use crate::saves::{self, LiveSaveSummary, SaveBackup};
+use crate::system::{HardwareInfo, TelemetryTracker};
+use crate::theme::{
+    AccentPreset, GradientLevel, MonetFlavor, MonetSeed, Palette, WallpaperPreset, draw_outer_glow,
+    gradient_h, lerp_color, load_wallpaper_and_seed, paint_wallpaper,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Play,
     Setup,
     Graphics,
+    Saves,
     Controls,
     Logs,
     Settings,
 }
 
-const NAV: [Tab; 5] = [Tab::Play, Tab::Setup, Tab::Graphics, Tab::Controls, Tab::Logs];
+const NAV: [Tab; 6] = [Tab::Play, Tab::Setup, Tab::Graphics, Tab::Saves, Tab::Controls, Tab::Logs];
 
 impl Tab {
     fn label(self) -> &'static str {
@@ -31,6 +40,7 @@ impl Tab {
             Self::Play => "Play",
             Self::Setup => "Setup",
             Self::Graphics => "Graphics",
+            Self::Saves => "Saves",
             Self::Controls => "Controls",
             Self::Logs => "Logs",
             Self::Settings => "Settings",
@@ -50,12 +60,38 @@ pub struct LauncherApp {
     pub log_rx: Receiver<LogEntry>,
     pub logs: VecDeque<LogEntry>,
     pub log_filter: Option<LogKind>,
+    pub log_search: String,
     pub stats: Stats,
     pub latest: Arc<Mutex<Option<ReleaseInfo>>>,
     pub launcher_latest: Arc<Mutex<Option<String>>>,
     pub upscaler_latest: Arc<Mutex<[Option<String>; 3]>>,
     pub bindings_text: String,
     pub budget_text: String,
+    pub card_budget_text: String,
+    pub save_name: String,
+    pub save_notes: String,
+    pub save_include_settings: bool,
+    pub save_status: String,
+    pub live_saves: Option<LiveSaveSummary>,
+    pub save_backups: Vec<SaveBackup>,
+    pub standalone_saves: Option<(String, PathBuf)>,
+    pub hardware: HardwareInfo,
+    pub telemetry: TelemetryTracker,
+    pub auto_tune_msg: String,
+    pub cached_game_found: bool,
+    pub cached_installed: bool,
+    pub cached_version: Option<String>,
+    pub cached_upscalers: [Option<String>; 3],
+    pub cached_buckets: Vec<(&'static str, PathBuf, u64)>,
+    pub cached_cache_mb: u64,
+    pub proton_tx: Sender<String>,
+    pub proton_rx: Receiver<String>,
+    pub was_installing: bool,
+    pub wallpaper_tex: Option<(String, egui::TextureHandle, MonetSeed)>,
+    pub selected_prebuilt: usize,
+    pub prebuilt_busy: Arc<AtomicBool>,
+    pub prebuilt_tx: Sender<Result<String, String>>,
+    pub prebuilt_rx: Receiver<Result<String, String>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -76,44 +112,73 @@ fn contrast(c: Color32) -> Color32 {
     if l > 150.0 { Color32::from_rgb(16, 16, 20) } else { Color32::WHITE }
 }
 
-/// Accent outline that fades in while the pointer is over `rect`.
+/// Soft outer neon glow + crisp luminous border that eases in while the pointer is over `rect`.
 fn hover_outline(ui: &Ui, rect: Rect, radius: u8, pal: &Palette, id: impl std::hash::Hash) {
-    let hov = ui.ctx().animate_bool_with_time(egui::Id::new(id), ui.rect_contains_pointer(rect), 0.18);
-    if hov > 0.0 {
-        let c = lerp_color(pal.accent_a, pal.accent_b, 0.5);
-        ui.painter().rect_stroke(rect, CornerRadius::same(radius), Stroke::new(1.0_f32, with_alpha(c, (hov * 120.0) as u8)), StrokeKind::Inside);
+    let hov = ui.ctx().animate_bool_with_time(egui::Id::new(id), ui.rect_contains_pointer(rect), 0.16);
+    if hov > 0.01 {
+        let c = lerp_color(pal.accent_a, pal.accent_b, 0.45);
+        draw_outer_glow(ui.painter(), rect, radius, c, hov * 0.48 * pal.mix);
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(radius),
+            Stroke::new(1.2_f32, with_alpha(c, (hov * 185.0) as u8)),
+            StrokeKind::Inside,
+        );
     }
 }
 
-/// A flat button: the fill eases toward the accent on hover, nothing else moves.
+/// Polished button with real smooth outer glow on hover and luminous rim.
 fn button(ui: &mut Ui, text: &str, look: Look, size: f32, min_h: f32, radius: u8, min_w: f32, pal: &Palette) -> egui::Response {
     let enabled = ui.is_enabled();
     let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(size), Color32::WHITE);
     let desired = Vec2::new((galley.size().x + 36.0).max(min_w), min_h.max(galley.size().y + 16.0));
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
-    let hov = ui.ctx().animate_bool_with_time(resp.id.with("hov"), resp.hovered() && enabled, 0.12);
+    let hov = ui.ctx().animate_bool_with_time(resp.id.with("hov"), resp.hovered() && enabled, 0.14);
     if resp.hovered() && enabled {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let accent = pal.accent_a;
+    let glow_col = match look {
+        Look::Danger => pal.danger,
+        Look::Hero | Look::Primary => lerp_color(pal.accent_a, pal.accent_b, 0.35),
+        _ => accent,
+    };
+    if enabled {
+        let glow_strength = match look {
+            Look::Hero => (0.55 + hov * 0.65) * pal.mix,
+            Look::Primary => (0.35 + hov * 0.60) * pal.mix,
+            Look::Choice(true) => (0.28 + hov * 0.45) * pal.mix,
+            Look::Soft | Look::Choice(false) => hov * 0.65 * pal.mix,
+            Look::Danger => (0.25 + hov * 0.65) * pal.mix,
+        };
+        draw_outer_glow(ui.painter(), rect, radius, glow_col, glow_strength);
+    }
     let (mut fill, mut text_col) = match look {
         Look::Primary | Look::Hero => {
             let base = pal.primary_fill;
-            let f = lerp_color(base, Color32::WHITE, hov * 0.12);
+            let f = lerp_color(base, Color32::WHITE, hov * 0.14);
             (f, contrast(f))
         }
-        Look::Soft | Look::Choice(false) => (lerp_color(pal.card_hi, accent, hov * 0.22), pal.text),
+        Look::Soft | Look::Choice(false) => (lerp_color(pal.card_hi, accent, hov * 0.24), pal.text),
         Look::Choice(true) => {
             let f = lerp_color(pal.primary_fill, accent, 0.5 + hov * 0.2);
             (f, contrast(f))
         }
-        Look::Danger => (lerp_color(pal.danger, Color32::WHITE, hov * 0.15), Color32::WHITE),
+        Look::Danger => (lerp_color(pal.danger, Color32::WHITE, hov * 0.14), Color32::WHITE),
     };
     if !enabled {
         fill = pal.card_hi.gamma_multiply(0.6);
         text_col = pal.muted.gamma_multiply(0.7);
     }
     ui.painter().rect_filled(rect, CornerRadius::same(radius), fill);
+    if enabled {
+        let border_col = match look {
+            Look::Hero | Look::Primary => with_alpha(Color32::WHITE, (55.0 + hov * 90.0) as u8),
+            Look::Danger => with_alpha(Color32::WHITE, (40.0 + hov * 80.0) as u8),
+            _ => with_alpha(glow_col, (35.0 + hov * 165.0) as u8),
+        };
+        ui.painter().rect_stroke(rect, CornerRadius::same(radius), Stroke::new(1.0_f32, border_col), StrokeKind::Inside);
+    }
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(size), text_col);
     resp
 }
@@ -126,28 +191,111 @@ fn choice(ui: &mut Ui, text: &str, on: bool, pal: &Palette) -> egui::Response {
     button(ui, text, Look::Choice(on), 13.5, 34.0, 18, 0.0, pal)
 }
 
-/// Slow drifting accent glow in the page background; kept clear of the panel's corners.
-fn ambient_glow(ui: &Ui, pal: &Palette, t: f64, on: bool) {
-    if !on {
-        return;
+/// Sleek pill toggle switch with smooth thumb animation.
+fn toggle_switch(ui: &mut Ui, on: &mut bool, animated: bool, pal: &Palette) -> bool {
+    let desired = Vec2::new(46.0, 24.0);
+    let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let r = ui.max_rect();
-    if r.width() < 500.0 || r.height() < 400.0 {
-        return;
+    let mut changed = false;
+    if resp.clicked() {
+        *on = !*on;
+        changed = true;
+        resp.mark_changed();
     }
-    let t = t as f32;
+    let t = if animated {
+        ui.ctx().animate_bool_with_time(resp.id, *on, 0.14)
+    } else if *on {
+        1.0
+    } else {
+        0.0
+    };
+    let bg = lerp_color(pal.card_hi, pal.accent_a, t);
+    ui.painter().rect_filled(rect, CornerRadius::same(12), bg);
+    ui.painter().rect_stroke(rect, CornerRadius::same(12), Stroke::new(1.0_f32, lerp_color(pal.outline, pal.accent_b, t * 0.7)), StrokeKind::Inside);
+    let cx = rect.left() + 12.0 + t * (rect.width() - 24.0);
+    ui.painter().circle_filled(egui::pos2(cx, rect.center().y), 8.5, Color32::WHITE);
+    changed
+}
+
+/// Renders a glowing neon FPS & frame-time sparkline chart.
+fn fps_sparkline(ui: &mut Ui, telemetry: &TelemetryTracker, target_fps: u32, pal: &Palette) {
+    let desired = Vec2::new(ui.available_width().min(310.0), 66.0);
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
     let p = ui.painter();
-    let radius = (r.height() * 0.30).min(220.0);
-    let orbs = [
-        (0.30 + 0.10 * (t * 0.23).sin(), 0.34 + 0.08 * (t * 0.31).cos(), pal.accent_a),
-        (0.70 + 0.08 * (t * 0.19).cos(), 0.66 + 0.08 * (t * 0.27).sin(), pal.accent_b),
+    p.rect_filled(rect, CornerRadius::same(14), with_alpha(pal.window, 175));
+    p.rect_stroke(rect, CornerRadius::same(14), Stroke::new(1.0_f32, with_alpha(pal.accent_a, 75)), StrokeKind::Inside);
+
+    if telemetry.samples.len() < 2 {
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "Live FPS telemetry ready",
+            FontId::proportional(12.0),
+            pal.muted,
+        );
+        return;
+    }
+
+    let inner = rect.shrink2(Vec2::new(10.0, 10.0));
+    let max_fps = (target_fps as f32 * 1.25).max(75.0);
+    // Target FPS dashed reference line
+    let target_y = inner.bottom() - ((target_fps as f32 / max_fps).clamp(0.0, 1.0) * inner.height());
+    p.line_segment(
+        [egui::pos2(inner.left(), target_y), egui::pos2(inner.right(), target_y)],
+        Stroke::new(1.0_f32, with_alpha(pal.accent_b, 90)),
+    );
+
+    let n = telemetry.samples.len();
+    let mut pts = Vec::with_capacity(n);
+    for (i, s) in telemetry.samples.iter().enumerate() {
+        let x = inner.left() + (i as f32 / (n - 1).max(1) as f32) * inner.width();
+        let y = inner.bottom() - (s.fps / max_fps).clamp(0.0, 1.0) * inner.height();
+        pts.push(egui::pos2(x, y));
+    }
+    // Soft neon glow stroke behind the crisp foreground curve
+    p.add(egui::Shape::line(pts.clone(), Stroke::new(4.5_f32, with_alpha(pal.accent_a, 48))));
+    p.add(egui::Shape::line(pts, Stroke::new(2.0_f32, pal.accent_a)));
+
+    if let Some(cur) = telemetry.current() {
+        let label = format!("{:.0} fps  •  1% {:.0}  •  {:.1} ms", cur.fps, telemetry.one_percent_low(), cur.ms);
+        p.text(
+            egui::pos2(rect.left() + 10.0, rect.top() + 8.0),
+            Align2::LEFT_TOP,
+            label,
+            FontId::monospace(10.5),
+            pal.text,
+        );
+    }
+}
+
+/// Renders a stacked color bar visualizing disk usage across cache buckets.
+fn cache_visualizer(ui: &mut Ui, buckets: &[(&'static str, PathBuf, u64)], pal: &Palette) {
+    let total: u64 = buckets.iter().map(|b| b.2).sum();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 12.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(6), pal.card_hi);
+    if total == 0 {
+        return;
+    }
+    let colors = [
+        pal.accent_a,
+        pal.accent_b,
+        Color32::from_rgb(56, 189, 248),
+        Color32::from_rgb(74, 222, 128),
+        Color32::from_rgb(251, 191, 36),
     ];
-    let layers = ((pal.mix * 60.0) as i32).clamp(6, 26);
-    for (fx, fy, color) in orbs {
-        let c = egui::pos2(r.left() + r.width() * fx, r.top() + r.height() * fy);
-        for i in 0..layers {
-            let k = i as f32 / layers as f32;
-            p.circle_filled(c, radius * (1.0 - k * 0.97), with_alpha(color, 2));
+    let mut x = rect.left();
+    for (i, (_, _, bytes)) in buckets.iter().enumerate() {
+        if *bytes == 0 {
+            continue;
+        }
+        let w = ((*bytes as f32 / total as f32) * rect.width()).max(4.0).min(rect.right() - x);
+        if w > 0.5 {
+            let seg = Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(x + w, rect.bottom()));
+            p.rect_filled(seg, CornerRadius::same(4), colors[i % colors.len()]);
+            x += w;
         }
     }
 }
@@ -183,6 +331,11 @@ fn draw_icon(p: &egui::Painter, c: egui::Pos2, tab: Tab, col: Color32) {
             p.rect_stroke(Rect::from_center_size(c - Vec2::new(0.0, 2.0), Vec2::new(20.0, 13.0)), CornerRadius::same(3), s, StrokeKind::Middle);
             p.line_segment([c + Vec2::new(-5.0, 9.0), c + Vec2::new(5.0, 9.0)], s);
         }
+        Tab::Saves => {
+            p.rect_stroke(Rect::from_center_size(c, Vec2::new(16.0, 16.0)), CornerRadius::same(2), s, StrokeKind::Middle);
+            p.rect_stroke(Rect::from_center_size(c + Vec2::new(0.0, -4.5), Vec2::new(8.0, 5.0)), CornerRadius::same(1), s, StrokeKind::Middle);
+            p.rect_stroke(Rect::from_center_size(c + Vec2::new(0.0, 4.0), Vec2::new(10.0, 6.0)), CornerRadius::same(1), s, StrokeKind::Middle);
+        }
         Tab::Controls => {
             p.rect_stroke(Rect::from_center_size(c, Vec2::new(22.0, 13.0)), CornerRadius::same(6), s, StrokeKind::Middle);
             p.line_segment([c + Vec2::new(-6.0, 0.0), c + Vec2::new(-2.0, 0.0)], s);
@@ -201,12 +354,11 @@ fn draw_icon(p: &egui::Painter, c: egui::Pos2, tab: Tab, col: Color32) {
     }
 }
 
-/// The Infinite mark: two linked rings that breathe slowly. Colour accents get a gradient disc with
-/// rings that contrast with it; neutral accents (OLED, Graphite) get a plain outlined mark.
-fn logo(ui: &mut Ui, pal: &Palette) {
+/// The Infinite mark: two linked rings that breathe slowly when animations are enabled.
+fn logo(ui: &mut Ui, pal: &Palette, animated: bool) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(54.0), Sense::hover());
     let c = rect.center();
-    let t = ui.ctx().input(|i| i.time) as f32;
+    let t = if animated { ui.ctx().input(|i| i.time) as f32 } else { 0.0 };
     let p = ui.painter();
     let (a, b) = (pal.accent_a, pal.accent_b);
     let spread = |x: Color32| x.r().max(x.g()).max(x.b()) - x.r().min(x.g()).min(x.b());
@@ -218,6 +370,8 @@ fn logo(ui: &mut Ui, pal: &Palette) {
         p.circle_stroke(c, r - 0.75, Stroke::new(1.5_f32, with_alpha(pal.text, 70)));
         ring_col = pal.text;
     } else {
+        // Soft neon halo behind the Infinite emblem
+        p.circle_filled(c, r + 5.0, with_alpha(a, 24));
         let mut mesh = egui::Mesh::default();
         let segs = 36usize;
         mesh.colored_vertex(c, lerp_color(a, b, 0.5));
@@ -237,7 +391,9 @@ fn logo(ui: &mut Ui, pal: &Palette) {
     let s = Stroke::new(2.6_f32, ring_col);
     p.circle_stroke(c - Vec2::new(sep, 0.0), 8.0, s);
     p.circle_stroke(c + Vec2::new(sep, 0.0), 8.0, s);
-    ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+    if animated {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+    }
 }
 
 fn fmt_time(secs: u64) -> String {
@@ -284,6 +440,25 @@ impl LauncherApp {
         }
         let bindings_text = backend::read_bindings(&config);
         let budget_text = if config.stream_budget == "default" { String::new() } else { config.stream_budget.clone() };
+        let card_budget_text = if config.card_budget_mb == "default" { String::new() } else { config.card_budget_mb.clone() };
+        let live_saves = saves::inspect_live_saves(&config);
+        let save_backups = saves::list_backups(&config);
+        let standalone_saves = saves::detect_standalone_saves(&config);
+        let hardware = HardwareInfo::detect();
+        let mut telemetry = TelemetryTracker::default();
+        telemetry.load_from_log(&config.install_dir.join("logs").join("play.log"));
+        let cached_game_found = config.game_found();
+        let cached_installed = config.installed();
+        let cached_version = config.installed_version();
+        let cached_upscalers = [
+            backend::upscaler_version(&config, backend::UpscalerKind::Dlss),
+            backend::upscaler_version(&config, backend::UpscalerKind::Fsr),
+            backend::upscaler_version(&config, backend::UpscalerKind::Streamline),
+        ];
+        let cached_buckets = backend::cache_buckets(&config);
+        let cached_cache_mb = cached_buckets.iter().map(|b| b.2).sum::<u64>() / (1024 * 1024);
+        let (proton_tx, proton_rx) = mpsc::channel();
+        let (prebuilt_tx, prebuilt_rx) = mpsc::channel();
         let start_tab = initial_tab.unwrap_or(Tab::Play);
         Self {
             config,
@@ -297,13 +472,102 @@ impl LauncherApp {
             log_rx,
             logs: VecDeque::new(),
             log_filter: None,
+            log_search: String::new(),
             stats: backend::load_stats(),
             latest,
             launcher_latest,
             upscaler_latest,
             bindings_text,
             budget_text,
+            card_budget_text,
+            save_name: String::new(),
+            save_notes: String::new(),
+            save_include_settings: true,
+            save_status: String::new(),
+            live_saves,
+            save_backups,
+            standalone_saves,
+            hardware,
+            telemetry,
+            auto_tune_msg: String::new(),
+            cached_game_found,
+            cached_installed,
+            cached_version,
+            cached_upscalers,
+            cached_buckets,
+            cached_cache_mb,
+            proton_tx,
+            proton_rx,
+            was_installing: false,
+            wallpaper_tex: None,
+            selected_prebuilt: 0,
+            prebuilt_busy: Arc::new(AtomicBool::new(false)),
+            prebuilt_tx,
+            prebuilt_rx,
         }
+    }
+
+    fn ensure_wallpaper_texture(&mut self, ctx: &egui::Context) -> (Option<egui::TextureHandle>, Option<MonetSeed>) {
+        // Master OLED Black turns off wallpaper completely (pure #000000).
+        let show_wp = self.config.theme.wallpaper && !self.config.theme.oled;
+        if !show_wp && !self.config.theme.monet_enabled {
+            return (None, None);
+        }
+        let key = match self.config.theme.wallpaper_preset {
+            WallpaperPreset::Custom => format!("custom:{}", self.config.theme.custom_wallpaper),
+            p => format!("preset:{}", p.label()),
+        };
+        let needs_load = self.wallpaper_tex.as_ref().is_none_or(|(k, _, _)| k != &key);
+        if needs_load {
+            let loaded = match self.config.theme.wallpaper_preset {
+                WallpaperPreset::Custom => {
+                    let p = PathBuf::from(&self.config.theme.custom_wallpaper);
+                    std::fs::read(&p)
+                        .ok()
+                        .and_then(|bytes| load_wallpaper_and_seed(ctx, &key, &bytes))
+                }
+                preset => preset
+                    .embedded_bytes()
+                    .and_then(|bytes| load_wallpaper_and_seed(ctx, &key, bytes)),
+            };
+            self.wallpaper_tex = loaded.map(|(tex, seed)| (key, tex, seed));
+        }
+        match &self.wallpaper_tex {
+            Some((_, tex, seed)) => (show_wp.then(|| tex.clone()), Some(*seed)),
+            None => (None, None),
+        }
+    }
+
+    fn refresh_disk_state(&mut self) {
+        self.cached_game_found = self.config.game_found();
+        self.cached_installed = self.config.installed();
+        self.cached_version = self.config.installed_version();
+        self.cached_upscalers = [
+            backend::upscaler_version(&self.config, backend::UpscalerKind::Dlss),
+            backend::upscaler_version(&self.config, backend::UpscalerKind::Fsr),
+            backend::upscaler_version(&self.config, backend::UpscalerKind::Streamline),
+        ];
+        self.cached_buckets = backend::cache_buckets(&self.config);
+        self.cached_cache_mb = self.cached_buckets.iter().map(|b| b.2).sum::<u64>() / (1024 * 1024);
+        self.wine_ok = backend::wine_available(&self.config.linux.wine_binary);
+    }
+
+    fn start_proton_download(&mut self) {
+        if self.installing.load(Ordering::Acquire) {
+            return;
+        }
+        let cfg = self.config.clone();
+        let tx = self.log_tx.clone();
+        let busy = self.installing.clone();
+        let done_tx = self.proton_tx.clone();
+        std::thread::spawn(move || backend::download_ge_proton(cfg, tx, busy, done_tx));
+        self.tab = Tab::Logs;
+    }
+
+    fn refresh_saves(&mut self) {
+        self.live_saves = saves::inspect_live_saves(&self.config);
+        self.save_backups = saves::list_backups(&self.config);
+        self.standalone_saves = saves::detect_standalone_saves(&self.config);
     }
 
     fn is_running(&self) -> bool {
@@ -312,8 +576,8 @@ impl LauncherApp {
 
     fn update_available(&self) -> Option<String> {
         let latest = self.latest.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.tag_name.clone();
-        let have = self.config.installed_version()?;
-        backend::is_newer(&latest, &have).then_some(latest)
+        let have = self.cached_version.as_deref()?;
+        backend::is_newer(&latest, have).then_some(latest)
     }
 
     fn launcher_update(&self) -> Option<String> {
@@ -339,9 +603,10 @@ impl LauncherApp {
     }
 
     fn sidebar(&mut self, ui: &mut Ui, pal: &Palette) {
+        let animated = self.config.theme.animations;
         ui.vertical_centered(|ui| {
             ui.add_space(16.0);
-            logo(ui, pal);
+            logo(ui, pal, animated);
             ui.add_space(14.0);
             for tab in NAV {
                 self.nav_item(ui, tab, pal);
@@ -363,7 +628,9 @@ impl LauncherApp {
         let pr = Rect::from_center_size(rect.center_top() + Vec2::new(0.0, 17.0), Vec2::new(w, 32.0));
         let bg_alpha = (sel_t.max(hov_t * 0.55) * 255.0) as u8;
         if bg_alpha > 0 {
-            let base = lerp_color(pal.card_hi, pal.accent_a, sel_t * 0.35);
+            let glow = sel_t.max(hov_t * 0.75) * 0.55 * pal.mix;
+            draw_outer_glow(ui.painter(), pr, 16, lerp_color(pal.accent_a, pal.accent_b, 0.3), glow);
+            let base = lerp_color(pal.card_hi, pal.accent_a, sel_t * 0.38);
             let fill = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), bg_alpha);
             ui.painter().rect_filled(pr, CornerRadius::same(16), fill);
         }
@@ -391,7 +658,7 @@ impl LauncherApp {
 
     fn play_page(&mut self, ui: &mut Ui, pal: &Palette) {
         let running = self.is_running();
-        let ready = self.config.installed() && self.config.game_found();
+        let ready = self.cached_installed && self.cached_game_found;
         let (a, b) = (pal.accent_a, pal.accent_b);
 
         if let Some(tag) = self.launcher_update() {
@@ -409,48 +676,140 @@ impl LauncherApp {
             ui.add_space(8.0);
         }
 
-        let hero = card().fill(pal.card).show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.set_min_height(170.0);
-            ui.label(RichText::new(if ready { "Ready to play" } else { "Setup needed" }).size(13.0).color(pal.muted));
-            ui.add_space(4.0);
-            ui.label(RichText::new("Play").size(38.0).color(pal.text));
-            let ver = self.config.installed_version().unwrap_or_else(|| "not installed".to_string());
-            ui.label(RichText::new(format!("{ver} \u{b7} {}", self.config.profile.label())).size(14.0).color(pal.muted));
-            ui.add_space(16.0);
-            ui.horizontal(|ui| {
-                if running {
-                    if button(ui, "Stop", Look::Danger, 15.0, 44.0, 22, 120.0, pal).clicked() {
-                        backend::stop_game(&self.running, &self.log_tx);
+        let hero = card()
+            .fill(pal.card)
+            .stroke(Stroke::new(1.0_f32, with_alpha(a, 70)))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.set_min_height(172.0);
+                ui.label(
+                    RichText::new(if ready { "INFINITE RUNNER  •  READY" } else { "INFINITE RUNNER  •  SETUP NEEDED" })
+                        .size(11.5)
+                        .color(lerp_color(a, b, 0.35)),
+                );
+                ui.add_space(4.0);
+                ui.label(RichText::new("Play").size(38.0).color(pal.text));
+                let ver = self.cached_version.clone().unwrap_or_else(|| "not installed".to_string());
+                let res_label = if self.config.resolution == "default" { "Default res" } else { &self.config.resolution };
+                ui.label(
+                    RichText::new(format!(
+                        "{ver}  \u{b7}  {}  \u{b7}  {res_label} @ {} fps",
+                        self.config.profile.label(),
+                        self.config.frame_rate
+                    ))
+                    .size(13.5)
+                    .color(pal.muted),
+                );
+                ui.add_space(16.0);
+                ui.horizontal_wrapped(|ui| {
+                    if running {
+                        if button(ui, "Stop", Look::Danger, 15.0, 44.0, 22, 120.0, pal).clicked() {
+                            backend::stop_game(&self.running, &self.log_tx);
+                        }
+                    } else {
+                        let clicked = ui
+                            .add_enabled_ui(ready, |ui| button(ui, "Play", Look::Hero, 16.0, 44.0, 22, 134.0, pal))
+                            .inner
+                            .clicked();
+                        if clicked {
+                            self.start_game();
+                            self.tab = Tab::Logs;
+                        }
                     }
-                } else {
-                    let clicked = ui.add_enabled_ui(ready, |ui| button(ui, "Play", Look::Hero, 16.0, 44.0, 22, 128.0, pal)).inner.clicked();
-                    if clicked {
-                        self.start_game();
-                        self.tab = Tab::Logs;
+                    egui::ComboBox::from_id_salt("play_profile_combo")
+                        .selected_text(self.config.profile.label())
+                        .width(120.0)
+                        .show_ui(ui, |ui| {
+                            for p in [Profile::X, Profile::S] {
+                                if ui.selectable_label(self.config.profile == p, p.label()).clicked() {
+                                    self.config.profile = p;
+                                    self.config.save();
+                                }
+                            }
+                        });
+                    egui::ComboBox::from_id_salt("play_preset_combo")
+                        .selected_text("Quick Preset...")
+                        .width(210.0)
+                        .show_ui(ui, |ui| {
+                            for preset in PerfPreset::ALL {
+                                if ui.selectable_label(false, preset.label()).clicked() {
+                                    self.config.apply_preset(preset);
+                                    self.budget_text = if self.config.stream_budget == "default" {
+                                        String::new()
+                                    } else {
+                                        self.config.stream_budget.clone()
+                                    };
+                                    backend::write_options(&self.config);
+                                    self.config.save();
+                                    backend::push_log(&self.log_tx, LogKind::Info, format!("Applied preset: {}", preset.label()));
+                                }
+                            }
+                        });
+                    if !ready {
+                        ui.add_space(6.0);
+                        if pill(ui, "Finish setup", false, pal).clicked() {
+                            self.tab = Tab::Setup;
+                        }
                     }
-                }
-                for p in [Profile::X, Profile::S] {
-                    if choice(ui, p.label(), self.config.profile == p, pal).clicked() {
-                        self.config.profile = p;
-                        self.config.save();
-                    }
-                }
-                if !ready {
-                    ui.add_space(6.0);
-                    if pill(ui, "Finish setup", false, pal).clicked() {
-                        self.tab = Tab::Setup;
-                    }
-                }
+                });
             });
-        });
         let hr = hero.response.rect;
         let line = Rect::from_min_max(egui::pos2(hr.left() + 26.0, hr.bottom() - 4.0), egui::pos2(hr.right() - 26.0, hr.bottom() - 2.0));
-        let mid = lerp_color(a, b, 0.5 + 0.5 * ((ui.ctx().input(|i| i.time) as f32) * 0.5).sin());
+        let t_line = if self.config.theme.animations { ui.ctx().input(|i| i.time) as f32 } else { 0.0 };
+        let mid = lerp_color(a, b, 0.5 + 0.5 * (t_line * 0.5).sin());
         let clear = with_alpha(mid, 0);
         let (l, r) = (Rect::from_min_max(line.min, egui::pos2(line.center().x, line.max.y)), Rect::from_min_max(egui::pos2(line.center().x, line.min.y), line.max));
         gradient_h(ui.painter(), l, clear, mid);
         gradient_h(ui.painter(), r, mid, clear);
+
+        // 4K 60fps RT Hardware Readiness Advisor Card
+        ui.add_space(12.0);
+        card()
+            .fill(pal.card)
+            .stroke(Stroke::new(1.0_f32, with_alpha(pal.outline, 130)))
+            .inner_margin(Margin::symmetric(18, 14))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        let tier = self.hardware.readiness();
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("4K RT Rig Advisor").size(15.0).color(pal.text));
+                            ui.label(RichText::new(format!("•  {}", tier.label())).size(13.0).color(pal.accent_b));
+                        });
+                        let vram_txt = if self.hardware.vram_mb > 0 {
+                            format!("{:.1} GB VRAM", self.hardware.vram_mb as f32 / 1024.0)
+                        } else {
+                            "Auto VRAM".to_string()
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "{} ({vram_txt})  •  {} ({} threads)  •  {} GB RAM",
+                                self.hardware.gpu_name, self.hardware.cpu_name, self.hardware.cpu_threads, self.hardware.ram_gb
+                            ))
+                            .size(12.0)
+                            .color(pal.muted),
+                        );
+                        if !self.auto_tune_msg.is_empty() {
+                            ui.label(RichText::new(&self.auto_tune_msg).size(12.0).color(pal.success));
+                        }
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if pill(ui, "Auto-Tune for My PC", true, pal).clicked() {
+                            let msg = self.hardware.apply_auto_tune(&mut self.config);
+                            self.budget_text = if self.config.stream_budget == "default" {
+                                String::new()
+                            } else {
+                                self.config.stream_budget.clone()
+                            };
+                            backend::write_options(&self.config);
+                            self.config.save();
+                            backend::push_log(&self.log_tx, LogKind::Info, msg.clone());
+                            self.auto_tune_msg = msg;
+                        }
+                    });
+                });
+            });
 
         ui.add_space(14.0);
         let stats = [
@@ -481,14 +840,15 @@ impl LauncherApp {
         ui.label(RichText::new("Checklist").size(20.0).color(pal.text));
         ui.add_space(6.0);
         let upd = self.update_available();
-        let rows: Vec<(String, bool, Tab)> = vec![
-            ("Game folder configured".to_string(), self.config.game_found(), Tab::Setup),
-            ("Runtime installed".to_string(), self.config.installed(), Tab::Setup),
-            (match &upd { Some(t) => format!("Up to date (update {t} available)"), None => "Up to date".into() }, upd.is_none() && self.config.installed(), Tab::Setup),
-            ("Wine / Proton found".to_string(), self.wine_ok, Tab::Settings),
+        let is_installing = self.installing.load(Ordering::Acquire);
+        let rows: Vec<(String, bool, Tab, bool)> = vec![
+            ("Game folder configured".to_string(), self.cached_game_found, Tab::Setup, false),
+            ("Runtime installed".to_string(), self.cached_installed, Tab::Setup, false),
+            (match &upd { Some(t) => format!("Up to date (update {t} available)"), None => "Up to date".into() }, upd.is_none() && self.cached_installed, Tab::Setup, false),
+            ("Wine / Proton found".to_string(), self.wine_ok, Tab::Settings, true),
         ];
         let rows = if cfg!(target_os = "linux") { rows } else { rows.into_iter().take(3).collect() };
-        for (row_i, (text, ok, target)) in rows.into_iter().enumerate() {
+        for (row_i, (text, ok, target, is_wine)) in rows.into_iter().enumerate() {
             let row = card().fill(pal.card).inner_margin(Margin::symmetric(18, 12)).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -496,8 +856,15 @@ impl LauncherApp {
                     ui.painter().circle_filled(r.center(), 6.0, if ok { pal.success } else { pal.warning });
                     ui.label(RichText::new(text).size(14.0).color(pal.text));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if !ok && pill(ui, "Fix", false, pal).clicked() {
-                            self.tab = target;
+                        if !ok {
+                            if is_wine && cfg!(target_os = "linux") {
+                                if ui.add_enabled_ui(!is_installing, |ui| pill(ui, "Download GE-Proton", true, pal)).inner.clicked() {
+                                    self.start_proton_download();
+                                }
+                            }
+                            if pill(ui, "Fix", false, pal).clicked() {
+                                self.tab = target;
+                            }
                         }
                     });
                 });
@@ -547,8 +914,8 @@ impl LauncherApp {
                     changed = true;
                 }
             });
-            let (t, c) = if self.config.game_found() { ("Game found", pal.success) } else { (" Not found yet", pal.warning) };
-            ui.label(RichText::new(t.trim()).size(13.0).color(c));
+            let (t, c) = if self.cached_game_found { ("Game found", pal.success) } else { ("Not found yet", pal.warning) };
+            ui.label(RichText::new(t).size(13.0).color(c));
         });
         ui.add_space(12.0);
 
@@ -557,7 +924,7 @@ impl LauncherApp {
         card().fill(pal.card).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.label(RichText::new("2  Install runtime").size(16.0).color(pal.text));
-            let ver = self.config.installed_version();
+            let ver = self.cached_version.clone();
             ui.label(
                 RichText::new(match (&ver, &upd) {
                     (Some(v), Some(n)) => format!("Installed {v}; {n} is available."),
@@ -606,7 +973,7 @@ impl LauncherApp {
             let latest_up = self.upscaler_latest.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let mut need_action = Vec::new();
             for (i, kind) in backend::UpscalerKind::ALL.iter().enumerate() {
-                let installed_ver = backend::upscaler_version(&self.config, *kind);
+                let installed_ver = self.cached_upscalers[i].clone();
                 let upstream = latest_up[i].as_deref();
                 let has_update = match (&installed_ver, upstream) {
                     (Some(have), Some(lat)) => have == "installed" || backend::is_newer(lat, have),
@@ -682,83 +1049,579 @@ impl LauncherApp {
                 }
             });
         });
+        if cfg!(target_os = "linux") {
+            ui.add_space(12.0);
+            card().fill(pal.card).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(RichText::new("4  Wine / GE-Proton (Linux)").size(16.0).color(pal.text));
+                let status = if self.wine_ok {
+                    format!("Detected: {}", self.config.linux.wine_binary)
+                } else {
+                    "Not detected — download the latest GE-Proton automatically in one click.".to_string()
+                };
+                ui.label(RichText::new(status).size(13.0).color(if self.wine_ok { pal.success } else { pal.warning }));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let lbl = if is_installing { "Downloading..." } else if self.wine_ok { "Download / Update GE-Proton" } else { "Download GE-Proton" };
+                    if ui.add_enabled_ui(!is_installing, |ui| pill(ui, lbl, !self.wine_ok, pal)).inner.clicked() {
+                        self.start_proton_download();
+                    }
+                });
+            });
+        }
+        if changed {
+            backend::write_options(&self.config);
+            self.config.save();
+            self.refresh_disk_state();
+        }
+    }
+
+    fn graphics_page(&mut self, ui: &mut Ui, pal: &Palette) {
+        heading(ui, "Graphics & 4K RT Tuning", "Clean dropdown controls and 1-click presets applied at every launch.", pal);
+        let mut changed = false;
+        let animated = self.config.theme.animations;
+
+        card().fill(pal.card).stroke(Stroke::new(1.0_f32, with_alpha(pal.outline, 130))).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Presets & Auto-Tune").size(16.0).color(pal.text));
+                    ui.label(RichText::new("Apply a curated 4K RT preset or auto-tune directly for your detected hardware.").size(12.5).color(pal.muted));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if pill(ui, "Auto-Tune for My PC", true, pal).clicked() {
+                        let msg = self.hardware.apply_auto_tune(&mut self.config);
+                        self.budget_text = if self.config.stream_budget == "default" { String::new() } else { self.config.stream_budget.clone() };
+                        self.auto_tune_msg = msg.clone();
+                        backend::push_log(&self.log_tx, LogKind::Info, msg);
+                        changed = true;
+                    }
+                    egui::ComboBox::from_id_salt("gfx_preset_combo")
+                        .selected_text("Apply Preset...")
+                        .width(230.0)
+                        .show_ui(ui, |ui| {
+                            for preset in PerfPreset::ALL {
+                                if ui.selectable_label(false, preset.label()).clicked() {
+                                    self.config.apply_preset(preset);
+                                    self.budget_text = if self.config.stream_budget == "default" { String::new() } else { self.config.stream_budget.clone() };
+                                    backend::push_log(&self.log_tx, LogKind::Info, format!("Applied preset: {}", preset.label()));
+                                    changed = true;
+                                }
+                            }
+                        });
+                });
+            });
+        });
+        ui.add_space(12.0);
+
+        card().fill(pal.card).stroke(Stroke::new(1.0_f32, with_alpha(pal.outline, 130))).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new("Display, Upscaling & Frame Generation").size(16.0).color(pal.text));
+            ui.add_space(8.0);
+            egui::Grid::new("gfx_grid").num_columns(4).spacing([18.0, 12.0]).show(ui, |ui| {
+                ui.label(RichText::new("Frame rate target").color(pal.muted));
+                egui::ComboBox::from_id_salt("gfx_fps")
+                    .selected_text(format!("{} fps", self.config.frame_rate))
+                    .width(180.0)
+                    .show_ui(ui, |ui| {
+                        for f in FRAME_RATES {
+                            if ui.selectable_label(self.config.frame_rate == f, format!("{f} fps")).clicked() {
+                                self.config.frame_rate = f;
+                                changed = true;
+                            }
+                        }
+                    });
+
+                ui.label(RichText::new("Output resolution").color(pal.muted));
+                let res_txt = if self.config.resolution == "default" { "Game default" } else { &self.config.resolution };
+                egui::ComboBox::from_id_salt("gfx_res")
+                    .selected_text(res_txt)
+                    .width(180.0)
+                    .show_ui(ui, |ui| {
+                        for r in RESOLUTIONS {
+                            let label = if r == "default" { "Game default" } else { r };
+                            if ui.selectable_label(self.config.resolution == r, label).clicked() {
+                                self.config.resolution = r.to_string();
+                                changed = true;
+                            }
+                        }
+                    });
+                ui.end_row();
+
+                ui.label(RichText::new("Upscaler").color(pal.muted));
+                egui::ComboBox::from_id_salt("gfx_upscaler")
+                    .selected_text(self.config.upscaler.to_uppercase())
+                    .width(180.0)
+                    .show_ui(ui, |ui| {
+                        for u in UPSCALERS {
+                            if ui.selectable_label(self.config.upscaler == u, u.to_uppercase()).clicked() {
+                                self.config.upscaler = u.to_string();
+                                changed = true;
+                            }
+                        }
+                    });
+
+                ui.label(RichText::new("Upscaler quality").color(pal.muted));
+                fn scale_label(s: &str) -> &str {
+                    match s {
+                        "default" => "Default",
+                        "native" => "Native",
+                        "quality" => "Quality",
+                        "balanced" => "Balanced",
+                        "performance" => "Performance",
+                        "ultra_performance" => "Ultra Performance",
+                        _ => s,
+                    }
+                }
+                egui::ComboBox::from_id_salt("gfx_scale")
+                    .selected_text(scale_label(&self.config.upscaler_scale))
+                    .width(180.0)
+                    .show_ui(ui, |ui| {
+                        for s in UPSCALER_SCALES {
+                            if ui.selectable_label(self.config.upscaler_scale == s, scale_label(s)).clicked() {
+                                self.config.upscaler_scale = s.to_string();
+                                changed = true;
+                            }
+                        }
+                    });
+                ui.end_row();
+
+                ui.label(RichText::new("Frame generation").color(pal.muted));
+                let fg_txt = if self.config.frame_generation == "off" { "Off" } else { &self.config.frame_generation };
+                egui::ComboBox::from_id_salt("gfx_fg")
+                    .selected_text(fg_txt)
+                    .width(180.0)
+                    .show_ui(ui, |ui| {
+                        for fg in FRAME_GEN_MODES {
+                            let label = if fg == "off" { "Off" } else { fg };
+                            if ui.selectable_label(self.config.frame_generation == fg, label).clicked() {
+                                self.config.frame_generation = fg.to_string();
+                                changed = true;
+                            }
+                        }
+                    });
+
+                ui.label(RichText::new("NVIDIA Reflex").color(pal.muted));
+                fn rf_label(s: &str) -> &str {
+                    match s {
+                        "default" => "Default",
+                        "on" => "On",
+                        "boost" => "On + Boost",
+                        "off" => "Off",
+                        _ => s,
+                    }
+                }
+                egui::ComboBox::from_id_salt("gfx_reflex")
+                    .selected_text(rf_label(&self.config.reflex))
+                    .width(180.0)
+                    .show_ui(ui, |ui| {
+                        for rf in REFLEX_MODES {
+                            if ui.selectable_label(self.config.reflex == rf, rf_label(rf)).clicked() {
+                                self.config.reflex = rf.to_string();
+                                changed = true;
+                            }
+                        }
+                    });
+                ui.end_row();
+
+                ui.label(RichText::new("Texture detail").color(pal.muted));
+                let tex_txt = TEXTURE_DETAILS
+                    .iter()
+                    .find(|(v, _)| *v == self.config.texture_detail)
+                    .map_or("Default (Full)", |(_, l)| *l);
+                egui::ComboBox::from_id_salt("gfx_tex")
+                    .selected_text(tex_txt)
+                    .width(180.0)
+                    .show_ui(ui, |ui| {
+                        for (val, label) in TEXTURE_DETAILS {
+                            if ui.selectable_label(self.config.texture_detail == val, label).clicked() {
+                                self.config.texture_detail = val.to_string();
+                                changed = true;
+                            }
+                        }
+                    });
+
+                ui.label(RichText::new("Descriptor stripes").color(pal.muted));
+                let stripe_label = |m: u8| match m {
+                    0 => "Legacy (64)",
+                    1 => "1024 hashed (Recommended)",
+                    _ => "16384 hashed",
+                };
+                egui::ComboBox::from_id_salt("gfx_stripes")
+                    .selected_text(stripe_label(self.config.descriptor_stripes))
+                    .width(180.0)
+                    .show_ui(ui, |ui| {
+                        for m in [0u8, 1, 2] {
+                            if ui.selectable_label(self.config.descriptor_stripes == m, stripe_label(m)).clicked() {
+                                self.config.descriptor_stripes = m;
+                                changed = true;
+                            }
+                        }
+                    });
+                ui.end_row();
+
+                ui.label(RichText::new("Owned add-ons").color(pal.muted));
+                egui::ComboBox::from_id_salt("gfx_addons")
+                    .selected_text(self.config.licenses.label())
+                    .width(180.0)
+                    .show_ui(ui, |ui| {
+                        for l in Licenses::ALL {
+                            if ui.selectable_label(self.config.licenses == l, l.label()).clicked() {
+                                self.config.licenses = l;
+                                changed = true;
+                            }
+                        }
+                    });
+
+                ui.label(RichText::new("Stream / Card MB").color(pal.muted));
+                ui.horizontal(|ui| {
+                    if ui.add(egui::TextEdit::singleline(&mut self.budget_text).hint_text("stream").desired_width(82.0)).changed() {
+                        let t = self.budget_text.trim();
+                        self.config.stream_budget = if t.is_empty() || t.parse::<u32>().is_err() { "default".into() } else { t.to_string() };
+                        changed = true;
+                    }
+                    if ui.add(egui::TextEdit::singleline(&mut self.card_budget_text).hint_text("card").desired_width(82.0)).changed() {
+                        let t = self.card_budget_text.trim();
+                        self.config.card_budget_mb = if t.is_empty() || t.parse::<u32>().is_err() { "default".into() } else { t.to_string() };
+                        changed = true;
+                    }
+                });
+                ui.end_row();
+            });
+
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                changed |= toggle_switch(ui, &mut self.config.heap_ahead, animated, pal);
+                ui.label(RichText::new("Pre-warm VRAM & upload heaps ahead of world load (LARP_HEAP_AHEAD)").size(13.5).color(pal.text));
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                changed |= toggle_switch(ui, &mut self.config.intro, animated, pal);
+                ui.label(RichText::new("Play intro video on startup").size(13.5).color(pal.text));
+            });
+        });
+        ui.add_space(10.0);
+        ui.label(RichText::new("Tip: Press F10 in-game for live INFINITE SETTINGS and F9 for the performance overlay.").size(12.5).color(pal.muted));
         if changed {
             backend::write_options(&self.config);
             self.config.save();
         }
     }
 
-    fn graphics_page(&mut self, ui: &mut Ui, pal: &Palette) {
-        heading(ui, "Graphics", "Saved to options.ini and applied at each launch.", pal);
-        let mut changed = false;
-        card().fill(pal.card).show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(RichText::new("Frame rate target").size(15.0).color(pal.text));
-            ui.horizontal(|ui| {
-                for f in FRAME_RATES {
-                    if choice(ui, &format!("{f} fps"), self.config.frame_rate == f, pal).clicked() {
-                        self.config.frame_rate = f;
-                        changed = true;
-                    }
-                }
+    fn saves_page(&mut self, ui: &mut Ui, pal: &Palette) {
+        let running = self.is_running();
+        let prebuilt_loading = self.prebuilt_busy.load(Ordering::Acquire);
+        heading(
+            ui,
+            "Save Manager",
+            "Quick backups, prebuilt story & test saves (auto-backed up before loading), and direct folder links.",
+            pal,
+        );
+
+        if running {
+            card().fill(pal.card).stroke(Stroke::new(1.0_f32, pal.warning)).inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new("Game is running — Load, Restore, and Delete are locked to prevent save corruption.")
+                        .size(13.0)
+                        .color(pal.warning),
+                );
             });
-            ui.add_space(12.0);
-            ui.label(RichText::new("Output size").size(15.0).color(pal.text));
-            ui.horizontal_wrapped(|ui| {
-                for r in RESOLUTIONS {
-                    if choice(ui, if r == "default" { "Game default" } else { r }, self.config.resolution == r, pal).clicked() {
-                        self.config.resolution = r.to_string();
-                        changed = true;
-                    }
-                }
-            });
-            ui.add_space(12.0);
-            ui.label(RichText::new("Add-ons you own").size(15.0).color(pal.text));
-            ui.horizontal(|ui| {
-                for l in Licenses::ALL {
-                    if choice(ui, l.label(), self.config.licenses == l, pal).clicked() {
-                        self.config.licenses = l;
-                        changed = true;
-                    }
-                }
-            });
-            ui.add_space(12.0);
-            ui.label(RichText::new("Streaming budget (MB)").size(15.0).color(pal.text));
-            ui.label(RichText::new("Lower it if your card's memory fills. Leave empty for the game's own.").size(12.5).color(pal.muted));
-            ui.horizontal(|ui| {
-                if ui.add(egui::TextEdit::singleline(&mut self.budget_text).hint_text("default").desired_width(120.0)).changed() {
-                    let t = self.budget_text.trim();
-                    self.config.stream_budget = if t.is_empty() || t.parse::<u32>().is_err() { "default".into() } else { t.to_string() };
-                    changed = true;
-                }
-                for v in ["2000", "3000", "4000"] {
-                    if choice(ui, v, self.config.stream_budget == v, pal).clicked() {
-                        self.config.stream_budget = v.to_string();
-                        self.budget_text = v.to_string();
-                        changed = true;
-                    }
-                }
-            });
-            ui.add_space(12.0);
-            ui.label(RichText::new("Descriptor locking (v0.5.0+)").size(15.0).color(pal.text));
-            ui.label(RichText::new("Spreads descriptor-heap locking across stripes to reduce contention in busy scenes.").size(12.5).color(pal.muted));
-            ui.horizontal(|ui| {
-                for (mode, label) in [(0u8, "Default"), (1, "1024 stripes"), (2, "16384 stripes")] {
-                    if choice(ui, label, self.config.descriptor_stripes == mode, pal).clicked() {
-                        self.config.descriptor_stripes = mode;
-                        changed = true;
-                    }
-                }
-            });
-            ui.add_space(12.0);
-            changed |= ui.checkbox(&mut self.config.intro, "Play the intro video").changed();
-        });
-        ui.add_space(10.0);
-        ui.label(RichText::new("The upscaler, frame generation and Reflex are set in game with F10.").size(12.5).color(pal.muted));
-        if changed {
-            backend::write_options(&self.config);
-            self.config.save();
+            ui.add_space(10.0);
         }
+
+        // 1. Live Saves & Clickable Folder Links
+        let backups_path = saves::backups_dir(&self.config);
+        let live_path = self
+            .live_saves
+            .as_ref()
+            .map(|s| s.saves_dir.clone())
+            .unwrap_or_else(|| self.config.install_dir.join("data"));
+
+        card().fill(pal.card).stroke(Stroke::new(1.0_f32, with_alpha(pal.outline, 130))).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Live Saves").size(16.0).color(pal.text));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if pill(ui, "Refresh", false, pal).clicked() {
+                        self.refresh_saves();
+                    }
+                    if pill(ui, "Quick Backup Now", true, pal).clicked() {
+                        match saves::create_backup(&self.config, "", "Quick backup", true) {
+                            Ok(b) => {
+                                self.save_status = format!("Backed up '{}' ({:.1} KB).", b.name, b.size_bytes as f64 / 1024.0);
+                                backend::push_log(&self.log_tx, LogKind::Info, self.save_status.clone());
+                                self.refresh_saves();
+                            }
+                            Err(e) => {
+                                self.save_status = format!("Backup failed: {e}");
+                                backend::push_log(&self.log_tx, LogKind::Error, self.save_status.clone());
+                            }
+                        }
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            if let Some(live) = &self.live_saves {
+                ui.label(
+                    RichText::new(format!(
+                        "Title ID: {}  •  {} container(s)  •  {:.1} KB",
+                        live.title_id,
+                        live.containers.len(),
+                        live.total_bytes as f64 / 1024.0
+                    ))
+                    .size(13.0)
+                    .color(pal.muted),
+                );
+            } else {
+                ui.label(
+                    RichText::new("No Title ID detected yet. Set your Game folder in Setup or launch the game once.")
+                        .size(13.0)
+                        .color(pal.muted),
+                );
+            }
+            ui.add_space(8.0);
+            // Clickable folder path links
+            egui::Grid::new("save_links_grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                ui.label(RichText::new("Live folder:").size(12.5).color(pal.muted));
+                if ui.link(RichText::new(live_path.display().to_string()).monospace().size(12.0).color(pal.accent_b)).clicked() {
+                    let _ = std::fs::create_dir_all(&live_path);
+                    let _ = open::that(&live_path);
+                }
+                ui.end_row();
+                ui.label(RichText::new("Backups folder:").size(12.5).color(pal.muted));
+                if ui.link(RichText::new(backups_path.display().to_string()).monospace().size(12.0).color(pal.accent_b)).clicked() {
+                    let _ = std::fs::create_dir_all(&backups_path);
+                    let _ = open::that(&backups_path);
+                }
+                ui.end_row();
+            });
+
+            if let Some((tid, src)) = self.standalone_saves.clone() {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("Found standalone saves for {tid}")).size(12.5).color(pal.accent_a));
+                    if pill(ui, "Import standalone saves", false, pal).clicked() {
+                        match saves::import_standalone_saves(&self.config, &tid, &src) {
+                            Ok(b) => {
+                                self.save_status = format!("Imported standalone saves as '{}'. Click Restore below to activate.", b.name);
+                                backend::push_log(&self.log_tx, LogKind::Info, self.save_status.clone());
+                                self.refresh_saves();
+                            }
+                            Err(e) => {
+                                self.save_status = format!("Import failed: {e}");
+                                backend::push_log(&self.log_tx, LogKind::Error, self.save_status.clone());
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        ui.add_space(12.0);
+
+        // 2. Prebuilt Saves (with Automatic Safety Backup)
+        card().fill(pal.card).stroke(Stroke::new(1.0_f32, with_alpha(pal.outline, 130))).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new("Prebuilt Saves").size(16.0).color(pal.text));
+            ui.label(
+                RichText::new("Load a prebuilt story or test save in one click — your current live save is automatically backed up first.")
+                    .size(12.5)
+                    .color(pal.muted),
+            );
+            ui.add_space(8.0);
+            let current_pb = &saves::PREBUILT_SAVES[self.selected_prebuilt.min(saves::PREBUILT_SAVES.len() - 1)];
+            ui.horizontal_wrapped(|ui| {
+                egui::ComboBox::from_id_salt("prebuilt_save_combo")
+                    .selected_text(format!("[{}] {}", current_pb.category, current_pb.label))
+                    .width(340.0)
+                    .show_ui(ui, |ui| {
+                        for (i, pb) in saves::PREBUILT_SAVES.iter().enumerate() {
+                            let txt = format!("[{}] {}", pb.category, pb.label);
+                            if ui.selectable_label(self.selected_prebuilt == i, txt).clicked() {
+                                self.selected_prebuilt = i;
+                            }
+                        }
+                    });
+                let btn_lbl = if prebuilt_loading { "Loading..." } else { "Load Save (Auto-Backup)" };
+                if ui
+                    .add_enabled_ui(!running && !prebuilt_loading, |ui| pill(ui, btn_lbl, true, pal))
+                    .inner
+                    .clicked()
+                {
+                    let cfg = self.config.clone();
+                    let pb = *current_pb;
+                    let busy = self.prebuilt_busy.clone();
+                    let tx = self.prebuilt_tx.clone();
+                    let log_tx = self.log_tx.clone();
+                    busy.store(true, Ordering::Release);
+                    self.save_status = format!("Backing up current save & loading '{}'...", pb.label);
+                    std::thread::spawn(move || {
+                        let res = saves::install_prebuilt_save(&cfg, &pb).map(|(msg, _)| msg);
+                        match &res {
+                            Ok(m) => backend::push_log(&log_tx, LogKind::Info, m.clone()),
+                            Err(e) => backend::push_log(&log_tx, LogKind::Error, format!("Prebuilt save failed: {e}")),
+                        }
+                        busy.store(false, Ordering::Release);
+                        let _ = tx.send(res);
+                    });
+                }
+            });
+            if !self.save_status.is_empty() {
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&self.save_status).size(12.5).color(pal.accent_a));
+                    if ui.link(RichText::new("Open backups folder").size(12.5).color(pal.accent_b)).clicked() {
+                        let _ = std::fs::create_dir_all(&backups_path);
+                        let _ = open::that(&backups_path);
+                    }
+                });
+            }
+        });
+        ui.add_space(12.0);
+
+        // 3. Custom Backups & Snapshots
+        card().fill(pal.card).stroke(Stroke::new(1.0_f32, with_alpha(pal.outline, 130))).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Your Backups ({})", self.save_backups.len())).size(16.0).color(pal.text));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if pill(ui, "Import .zip", false, pal).clicked()
+                        && let Some(zip) = rfd::FileDialog::new().add_filter("Save Zip", &["zip"]).pick_file()
+                    {
+                        match saves::import_zip_backup(&self.config, &zip, &self.save_name) {
+                            Ok(b) => {
+                                self.save_status = format!("Imported '{}' into Save Manager.", b.name);
+                                backend::push_log(&self.log_tx, LogKind::Info, self.save_status.clone());
+                                self.refresh_saves();
+                            }
+                            Err(e) => {
+                                self.save_status = format!("Import failed: {e}");
+                                backend::push_log(&self.log_tx, LogKind::Error, self.save_status.clone());
+                            }
+                        }
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.save_name)
+                        .hint_text("Snapshot name (e.g. Downtown RT Test)")
+                        .desired_width(250.0),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.save_notes)
+                        .hint_text("Optional note")
+                        .desired_width(180.0),
+                );
+                ui.checkbox(&mut self.save_include_settings, "+settings");
+                if pill(ui, "Save Snapshot", true, pal).clicked() {
+                    match saves::create_backup(
+                        &self.config,
+                        &self.save_name,
+                        &self.save_notes,
+                        self.save_include_settings,
+                    ) {
+                        Ok(b) => {
+                            self.save_status = format!("Saved snapshot '{}' ({:.1} KB).", b.name, b.size_bytes as f64 / 1024.0);
+                            backend::push_log(&self.log_tx, LogKind::Info, self.save_status.clone());
+                            self.save_name.clear();
+                            self.save_notes.clear();
+                            self.refresh_saves();
+                        }
+                        Err(e) => {
+                            self.save_status = format!("Snapshot failed: {e}");
+                            backend::push_log(&self.log_tx, LogKind::Error, self.save_status.clone());
+                        }
+                    }
+                }
+            });
+            ui.add_space(10.0);
+            if self.save_backups.is_empty() {
+                ui.label(RichText::new("No backups yet. Click 'Quick Backup Now' or create a named snapshot above.").size(13.0).color(pal.muted));
+            } else {
+                let backups = self.save_backups.clone();
+                for b in &backups {
+                    Frame::new()
+                        .fill(pal.card_hi)
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(&b.name).size(14.0).color(pal.text));
+                                    let mut meta = format!(
+                                        "{}  •  Title {}  •  {:.1} KB",
+                                        b.created_at,
+                                        b.title_id,
+                                        b.size_bytes as f64 / 1024.0
+                                    );
+                                    if b.includes_settings {
+                                        meta.push_str("  •  +settings");
+                                    }
+                                    ui.label(RichText::new(meta).size(12.0).color(pal.muted));
+                                    if !b.notes.is_empty() {
+                                        ui.label(RichText::new(&b.notes).size(11.5).color(pal.muted));
+                                    }
+                                    if ui
+                                        .link(
+                                            RichText::new(format!("Folder: {}", b.zip_path.display()))
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(pal.accent_b),
+                                        )
+                                        .clicked()
+                                        && let Some(parent) = b.zip_path.parent()
+                                    {
+                                        let _ = open::that(parent);
+                                    }
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add_enabled_ui(!running, |ui| button(ui, "Delete", Look::Danger, 12.5, 30.0, 15, 0.0, pal))
+                                        .inner
+                                        .clicked()
+                                    {
+                                        let _ = saves::delete_backup(&self.config, b);
+                                        self.save_status = format!("Deleted '{}'.", b.name);
+                                        self.refresh_saves();
+                                    }
+                                    if pill(ui, "Export", false, pal).clicked()
+                                        && let Some(dest) = rfd::FileDialog::new()
+                                            .set_file_name(format!("{}.zip", b.id))
+                                            .add_filter("Save Zip", &["zip"])
+                                            .save_file()
+                                    {
+                                        match saves::export_backup(b, &dest) {
+                                            Ok(()) => self.save_status = format!("Exported to {}", dest.display()),
+                                            Err(e) => self.save_status = format!("Export failed: {e}"),
+                                        }
+                                    }
+                                    if ui
+                                        .add_enabled_ui(!running, |ui| pill(ui, "Restore", true, pal))
+                                        .inner
+                                        .clicked()
+                                    {
+                                        match saves::restore_backup(&self.config, b) {
+                                            Ok(msg) => {
+                                                self.save_status = msg.clone();
+                                                backend::push_log(&self.log_tx, LogKind::Info, msg);
+                                                self.refresh_saves();
+                                            }
+                                            Err(e) => {
+                                                self.save_status = format!("Restore failed: {e}");
+                                                backend::push_log(&self.log_tx, LogKind::Error, self.save_status.clone());
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
+            }
+        });
     }
 
     fn controls_page(&mut self, ui: &mut Ui, pal: &Palette) {
@@ -787,10 +1650,30 @@ impl LauncherApp {
 
     fn logs_page(&mut self, ui: &mut Ui, pal: &Palette) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Logs").size(24.0).color(pal.text));
+            ui.label(RichText::new("Logs & Diagnostics").size(24.0).color(pal.text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if pill(ui, "Clear", false, pal).clicked() {
                     self.logs.clear();
+                }
+                if pill(ui, "Export Bundle", true, pal).clicked()
+                    && let Some(dest) = rfd::FileDialog::new()
+                        .set_file_name("infinite-diagnostics.zip")
+                        .add_filter("Zip archive", &["zip"])
+                        .save_file()
+                {
+                    match backend::export_diagnostic_bundle(&self.config, &dest) {
+                        Ok(n) => backend::push_log(&self.log_tx, LogKind::Info, format!("Exported {n} diagnostic files to {}", dest.display())),
+                        Err(e) => backend::push_log(&self.log_tx, LogKind::Error, format!("Diagnostic export failed: {e}")),
+                    }
+                }
+                if pill(ui, "Copy", false, pal).clicked() {
+                    let text: String = self
+                        .logs
+                        .iter()
+                        .map(|e| format!("[{}] {}", e.timestamp, e.message))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    ui.ctx().copy_text(text);
                 }
                 for (k, l) in [(Some(LogKind::Error), "Errors"), (Some(LogKind::Game), "Game"), (Some(LogKind::Setup), "Setup"), (None, "All")] {
                     if choice(ui, l, self.log_filter == k, pal).clicked() {
@@ -800,10 +1683,20 @@ impl LauncherApp {
             });
         });
         ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.log_search).hint_text("Search logs...").desired_width(320.0));
+            let stalls = self.config.install_dir.join("data").join("stalls.log");
+            if stalls.is_file() && pill(ui, "Open stalls.log", false, pal).clicked() {
+                let _ = open::that(stalls);
+            }
+        });
+        ui.add_space(6.0);
+        let needle = self.log_search.trim().to_ascii_lowercase();
         let filtered: Vec<&LogEntry> = self
             .logs
             .iter()
             .filter(|e| self.log_filter.is_none_or(|f| e.kind == f))
+            .filter(|e| needle.is_empty() || e.message.to_ascii_lowercase().contains(&needle))
             .collect();
         Frame::new().fill(pal.card).corner_radius(CornerRadius::same(18)).inner_margin(Margin::same(14)).show(ui, |ui| {
             ScrollArea::vertical()
@@ -827,43 +1720,172 @@ impl LauncherApp {
         heading(ui, "Settings", "", pal);
         ScrollArea::vertical().show(ui, |ui| {
             let mut changed = false;
-            card().fill(pal.card).show(ui, |ui| {
+            let animated = self.config.theme.animations;
+            card().fill(pal.card).stroke(Stroke::new(1.0_f32, with_alpha(pal.outline, 130))).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.label(RichText::new("Appearance").size(16.0).color(pal.text));
-                ui.add_space(4.0);
-                ui.label(RichText::new("Mode").size(13.0).color(pal.muted));
+                ui.label(RichText::new("Appearance").size(17.0).color(pal.text));
+                ui.label(RichText::new("Wallpaper framing, Dynamic Material You (Monet) color extraction, and surface controls.").size(12.5).color(pal.muted));
+                ui.add_space(12.0);
+
+                // --- 0. Master OLED Black Switch ---
                 ui.horizontal(|ui| {
-                    for (label, dark, oled) in [("Dark", true, false), ("OLED black", true, true), ("Light", false, false)] {
-                        let on = self.config.theme.dark_mode == dark && self.config.theme.oled == oled;
-                        if choice(ui, label, on, pal).clicked() {
-                            self.config.theme.dark_mode = dark;
-                            self.config.theme.oled = oled;
-                            changed = true;
+                    if toggle_switch(ui, &mut self.config.theme.oled, animated, pal) {
+                        if self.config.theme.oled {
+                            self.config.theme.dark_mode = true;
                         }
+                        changed = true;
                     }
+                    ui.label(RichText::new("Master OLED Black").size(14.5).color(pal.text));
+                    ui.label(RichText::new("(true #000000 background, no wallpaper or haze)").size(12.0).color(pal.muted));
                 });
-                ui.add_space(6.0);
-                ui.label(RichText::new("Accent").size(13.0).color(pal.muted));
-                ui.horizontal_wrapped(|ui| {
-                    for p in AccentPreset::ALL {
-                        let (c1, c2) = p.swatch();
-                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(108.0, 42.0), Sense::click());
-                        ui.painter().rect_filled(rect, CornerRadius::same(21), pal.card_hi);
-                        let bar = Rect::from_min_max(rect.left_bottom() + Vec2::new(20.0, -9.0), rect.right_bottom() - Vec2::new(20.0, 5.0));
-                        gradient_h(ui.painter(), bar, c1, c2);
-                        ui.painter().text(rect.center() - Vec2::new(0.0, 4.0), Align2::CENTER_CENTER, p.label(), FontId::proportional(12.5), pal.text);
-                        if self.config.theme.preset == p {
-                            ui.painter().rect_stroke(rect, CornerRadius::same(21), Stroke::new(2.0_f32, c1), StrokeKind::Inside);
-                        }
-                        if resp.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                            ui.painter().rect_stroke(rect, CornerRadius::same(21), Stroke::new(1.5_f32, with_alpha(c2, 200)), StrokeKind::Inside);
-                        }
-                        if resp.clicked() {
-                            self.config.theme.preset = p;
-                            changed = true;
-                        }
+
+                if !self.config.theme.oled {
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+
+                    // --- 1. Wallpaper ---
+                    ui.horizontal(|ui| {
+                        changed |= toggle_switch(ui, &mut self.config.theme.wallpaper, animated, pal);
+                        ui.label(RichText::new("Wallpaper").size(14.0).color(pal.text));
+                        ui.label(RichText::new("(turn off for pure color theme)").size(12.0).color(pal.muted));
+                    });
+                    if self.config.theme.wallpaper {
+                        ui.add_space(6.0);
+                        egui::Grid::new("wp_grid").num_columns(4).spacing([16.0, 10.0]).show(ui, |ui| {
+                            ui.label(RichText::new("Image").color(pal.muted));
+                            ui.horizontal(|ui| {
+                                egui::ComboBox::from_id_salt("theme_wp_combo")
+                                    .selected_text(self.config.theme.wallpaper_preset.label())
+                                    .width(180.0)
+                                    .show_ui(ui, |ui| {
+                                        for wp in WallpaperPreset::ALL {
+                                            if ui.selectable_label(self.config.theme.wallpaper_preset == wp, wp.label()).clicked() {
+                                                self.config.theme.wallpaper_preset = wp;
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                                if self.config.theme.wallpaper_preset == WallpaperPreset::Custom
+                                    && pill(ui, "Choose Image...", false, pal).clicked()
+                                    && let Some(p) = rfd::FileDialog::new()
+                                        .add_filter("Image", &["jpg", "jpeg", "png"])
+                                        .pick_file()
+                                {
+                                    self.config.theme.custom_wallpaper = p.to_string_lossy().into_owned();
+                                    changed = true;
+                                }
+                            });
+                            ui.label(RichText::new("Dim").color(pal.muted));
+                            changed |= ui.add(egui::Slider::new(&mut self.config.theme.wallpaper_dim, 0.20..=0.85).show_value(false)).changed();
+                            ui.end_row();
+                        });
                     }
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                // --- 2. Dynamic Material You (Monet) / Accent Theme ---
+                ui.horizontal(|ui| {
+                    changed |= toggle_switch(ui, &mut self.config.theme.monet_enabled, animated, pal);
+                    ui.label(RichText::new("Dynamic Material You (Monet)").size(14.0).color(pal.text));
+                    ui.label(RichText::new("(auto-extracts colors from any wallpaper)").size(12.0).color(pal.muted));
+                });
+                ui.add_space(8.0);
+                egui::Grid::new("color_grid").num_columns(4).spacing([16.0, 10.0]).show(ui, |ui| {
+                    if self.config.theme.monet_enabled {
+                        ui.label(RichText::new("Material You flavor").color(pal.muted));
+                        egui::ComboBox::from_id_salt("monet_flavor_combo")
+                            .selected_text(self.config.theme.monet_flavor.label())
+                            .width(205.0)
+                            .show_ui(ui, |ui| {
+                                for f in MonetFlavor::ALL {
+                                    if ui.selectable_label(self.config.theme.monet_flavor == f, f.label()).clicked() {
+                                        self.config.theme.monet_flavor = f;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        ui.label(RichText::new("Generated palette").color(pal.muted));
+                        ui.horizontal(|ui| {
+                            for c in [pal.accent_a, pal.accent_b, pal.card_hi, pal.outline] {
+                                let (r, _) = ui.allocate_exact_size(Vec2::new(22.0, 18.0), Sense::hover());
+                                ui.painter().rect_filled(r, CornerRadius::same(6), c);
+                                ui.painter().rect_stroke(r, CornerRadius::same(6), Stroke::new(1.0_f32, with_alpha(Color32::WHITE, 45)), StrokeKind::Inside);
+                            }
+                        });
+                    } else {
+                        ui.label(RichText::new("Accent theme").color(pal.muted));
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("theme_accent_combo")
+                                .selected_text(self.config.theme.preset.label())
+                                .width(205.0)
+                                .show_ui(ui, |ui| {
+                                    for p in AccentPreset::ALL {
+                                        if ui.selectable_label(self.config.theme.preset == p, p.label()).clicked() {
+                                            self.config.theme.preset = p;
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                            let (c1, c2) = self.config.theme.preset.swatch();
+                            let (sr, _) = ui.allocate_exact_size(Vec2::new(42.0, 16.0), Sense::hover());
+                            gradient_h(ui.painter(), sr, c1, c2);
+                        });
+                        ui.label("");
+                        ui.label("");
+                    }
+                    ui.end_row();
+                });
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                // --- 3. Surface & Motion ---
+                egui::Grid::new("surface_grid").num_columns(4).spacing([16.0, 10.0]).show(ui, |ui| {
+                    ui.label(RichText::new("Surface mode").color(pal.muted));
+                    let mode_txt = match (self.config.theme.dark_mode, self.config.theme.oled) {
+                        (true, true) => "OLED Black",
+                        (true, false) => "Dark Glass",
+                        (false, _) => "Light",
+                    };
+                    egui::ComboBox::from_id_salt("theme_mode_combo")
+                        .selected_text(mode_txt)
+                        .width(180.0)
+                        .show_ui(ui, |ui| {
+                            for (label, dark, oled) in [("Dark Glass", true, false), ("OLED Black", true, true), ("Light", false, false)] {
+                                let on = self.config.theme.dark_mode == dark && self.config.theme.oled == oled;
+                                if ui.selectable_label(on, label).clicked() {
+                                    self.config.theme.dark_mode = dark;
+                                    self.config.theme.oled = oled;
+                                    changed = true;
+                                }
+                            }
+                        });
+
+                    ui.label(RichText::new("Glow intensity").color(pal.muted));
+                    egui::ComboBox::from_id_salt("theme_glow_combo")
+                        .selected_text(self.config.theme.gradient_level.label())
+                        .width(180.0)
+                        .show_ui(ui, |ui| {
+                            for g in GradientLevel::ALL {
+                                if ui.selectable_label(self.config.theme.gradient_level == g, g.label()).clicked() {
+                                    self.config.theme.gradient_level = g;
+                                    changed = true;
+                                }
+                            }
+                        });
+                    ui.end_row();
+                });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    changed |= toggle_switch(ui, &mut self.config.theme.animations, animated, pal);
+                    ui.label(RichText::new("Launcher animations").size(13.5).color(pal.text));
+                    ui.label(RichText::new("(off = 0% idle GPU)").size(12.0).color(pal.muted));
                 });
             });
             ui.add_space(12.0);
@@ -897,10 +1919,17 @@ impl LauncherApp {
                 ui.add_space(4.0);
                 changed |= ui.checkbox(&mut self.config.auto_update, "Auto update runtime when the launcher opens").changed();
                 ui.add_space(6.0);
-                let cache_mb = backend::dir_size_mb(&self.config.install_dir.join("cache"));
-                ui.horizontal(|ui| {
-                    if pill(ui, &format!("Clear shader cache ({cache_mb} MB)"), false, pal).clicked() {
+                let cache_mb = self.cached_cache_mb;
+                ui.horizontal_wrapped(|ui| {
+                    if pill(ui, &format!("Clear all caches ({cache_mb} MB)"), false, pal).clicked() {
                         backend::clear_shader_cache(&self.config, &self.log_tx);
+                        self.refresh_disk_state();
+                    }
+                    if pill(ui, "Apply NVIDIA profile", false, pal).clicked() {
+                        let cfg = self.config.clone();
+                        let tx = self.log_tx.clone();
+                        std::thread::spawn(move || backend::run_nvprofile(cfg, tx));
+                        self.tab = Tab::Logs;
                     }
                     if pill(ui, "Open game log", false, pal).clicked() {
                         let _ = open::that(self.config.install_dir.join("logs"));
@@ -911,6 +1940,37 @@ impl LauncherApp {
                         let _ = open::that(d);
                     }
                 });
+                ui.add_space(8.0);
+                ui.label(RichText::new("Interactive cache visualizer (click any bucket to clear)").size(13.5).color(pal.muted));
+                let buckets = self.cached_buckets.clone();
+                cache_visualizer(ui, &buckets, pal);
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (label, path, bytes) in buckets {
+                        let mb = bytes / (1024 * 1024);
+                        if choice(ui, &format!("{label} ({mb} MB)"), false, pal).clicked() {
+                            match backend::clear_cache_bucket(&path) {
+                                Ok(()) => {
+                                    backend::push_log(&self.log_tx, LogKind::Info, format!("Cleared {label}."));
+                                    self.refresh_disk_state();
+                                }
+                                Err(e) => backend::push_log(&self.log_tx, LogKind::Error, e),
+                            }
+                        }
+                    }
+                });
+            });
+            ui.add_space(12.0);
+            card().fill(pal.card).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(RichText::new("Advanced launch overrides").size(16.0).color(pal.text));
+                ui.label(RichText::new("Optional extra title args and KEY=VALUE environment overrides (one per line).").size(12.5).color(pal.muted));
+                ui.add_space(6.0);
+                ui.label(RichText::new("Extra title arguments").size(13.0).color(pal.muted));
+                changed |= ui.add(egui::TextEdit::singleline(&mut self.config.custom_args).hint_text("e.g. -windowed").desired_width(f32::INFINITY)).changed();
+                ui.add_space(6.0);
+                ui.label(RichText::new("Custom environment variables").size(13.0).color(pal.muted));
+                changed |= ui.add(egui::TextEdit::multiline(&mut self.config.custom_env).desired_rows(3).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace).hint_text("LARP_GPU_TIMING=1")).changed();
             });
             if cfg!(target_os = "linux") {
                 ui.add_space(12.0);
@@ -939,6 +1999,11 @@ impl LauncherApp {
                         changed |= ui.checkbox(&mut self.config.linux.disable_reflex, "Off under Wine (avoids latency stalls)").changed();
                         ui.end_row();
                     });
+                    ui.add_space(8.0);
+                    let is_installing = self.installing.load(Ordering::Acquire);
+                    if ui.add_enabled_ui(!is_installing, |ui| pill(ui, if is_installing { "Downloading GE-Proton..." } else { "Download latest GE-Proton" }, !self.wine_ok, pal)).inner.clicked() {
+                        self.start_proton_download();
+                    }
                 });
             }
             if changed {
@@ -952,49 +2017,98 @@ impl eframe::App for LauncherApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         for _ in 0..512 {
             let Ok(e) = self.log_rx.try_recv() else { break };
+            if e.kind == LogKind::Game {
+                self.telemetry.ingest_line(&e.message);
+            }
             self.logs.push_back(e);
             if self.logs.len() > 3000 {
                 self.logs.pop_front();
             }
         }
+        while let Ok(new_wine) = self.proton_rx.try_recv() {
+            self.config.linux.wine_binary = new_wine;
+            self.config.save();
+            self.refresh_disk_state();
+        }
+        while let Ok(res) = self.prebuilt_rx.try_recv() {
+            match res {
+                Ok(msg) => self.save_status = msg,
+                Err(e) => self.save_status = format!("Prebuilt save error: {e}"),
+            }
+            self.refresh_saves();
+        }
+        let now_installing = self.installing.load(Ordering::Acquire);
+        if self.was_installing && !now_installing {
+            self.refresh_disk_state();
+        }
+        self.was_installing = now_installing;
+        let (wp_tex, monet_seed) = self.ensure_wallpaper_texture(ctx);
+        let has_wp = wp_tex.is_some();
         let was_running = self.is_running();
-        let pal = Palette::from_settings(&self.config.theme);
+        let pal = Palette::from_settings(&self.config.theme, monet_seed);
         pal.apply(ctx, self.config.theme.dark_mode);
 
+        let animated = self.config.theme.animations;
         let now = ctx.input(|i| i.time);
         if self.tab != self.prev_tab {
             self.prev_tab = self.tab;
             self.tab_switched_at = now;
+            self.refresh_disk_state();
+            if self.tab == Tab::Saves {
+                self.refresh_saves();
+            }
         }
-        let raw = if self.tab_switched_at < 0.0 {
+        let raw = if !animated || self.tab_switched_at < 0.0 {
             1.0_f32
         } else {
             ((now - self.tab_switched_at).max(0.0) / 0.18).min(1.0) as f32
         };
         let ease = raw * raw * (3.0 - 2.0 * raw);
-        if raw < 1.0 {
+        if animated && raw < 1.0 {
             ctx.request_repaint();
         }
 
-        egui::SidePanel::left("nav").exact_width(100.0).resizable(false).frame(Frame::new().fill(pal.window)).show(ctx, |ui| self.sidebar(ui, &pal));
+        // Paint full-bleed wallpaper across the ENTIRE app window (behind sidebar + main panel).
+        if let Some(tex) = &wp_tex {
+            let bg_painter = ctx.layer_painter(egui::LayerId::background());
+            paint_wallpaper(&bg_painter, ctx.screen_rect(), tex, &self.config.theme);
+        }
+
+        let nav_fill = if has_wp {
+            with_alpha(pal.window, if self.config.theme.dark_mode { 145 } else { 175 })
+        } else {
+            pal.window
+        };
+        let outer_fill = if has_wp { Color32::TRANSPARENT } else { pal.window };
+        let inner_panel_fill = if has_wp {
+            with_alpha(pal.panel, if self.config.theme.dark_mode { 72 } else { 115 })
+        } else {
+            pal.panel
+        };
+
+        egui::SidePanel::left("nav")
+            .exact_width(100.0)
+            .resizable(false)
+            .frame(Frame::new().fill(nav_fill))
+            .show(ctx, |ui| self.sidebar(ui, &pal));
 
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(pal.window).inner_margin(Margin { left: 0, right: 12, top: 12, bottom: 12 }))
+            .frame(Frame::new().fill(outer_fill).inner_margin(Margin { left: 10, right: 12, top: 12, bottom: 12 }))
             .show(ctx, |ui| {
                 Frame::new()
-                    .fill(pal.panel)
-                    .stroke(Stroke::new(1.0_f32, pal.outline))
+                    .fill(inner_panel_fill)
+                    .stroke(Stroke::new(1.0_f32, with_alpha(pal.outline, if has_wp { 120 } else { 255 })))
                     .corner_radius(CornerRadius::same(26))
                     .inner_margin(Margin::same(18))
                     .show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
-                    ambient_glow(ui, &pal, now, self.config.theme.ambient);
                     ui.multiply_opacity(ease);
                     ui.add_space((1.0 - ease) * 8.0);
                     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.tab {
                         Tab::Play => self.play_page(ui, &pal),
                         Tab::Setup => self.setup_page(ui, &pal),
                         Tab::Graphics => self.graphics_page(ui, &pal),
+                        Tab::Saves => self.saves_page(ui, &pal),
                         Tab::Controls => self.controls_page(ui, &pal),
                         Tab::Logs => self.logs_page(ui, &pal),
                         Tab::Settings => self.settings_page(ui, &pal),
