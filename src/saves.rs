@@ -559,19 +559,20 @@ pub struct PrebuiltSave {
     pub filename: &'static str,
 }
 
-/// Curated prebuilt test & story saves (community collection via isaac-btw/AmericasLauncher).
+/// Curated prebuilt test & progression saves (community collection via isaac-btw/AmericasLauncher).
+/// Labels and local cache filenames are generic/spoiler-free; `filename` matches the remote archive.
 pub const PREBUILT_SAVES: &[PrebuiltSave] = &[
-    PrebuiltSave { label: "Chapter 1 — Jason's House", category: "Chapter 1", filename: "Chapter 1 - Jason House.zip" },
-    PrebuiltSave { label: "Chapter 1 — Missions 1–19", category: "Chapter 1", filename: "Chapter 1 - Missions 1-19.zip" },
-    PrebuiltSave { label: "Chapter 2 — Both Characters Unlocked", category: "Chapter 2", filename: "Chapter 2 - Can control both characters.zip" },
-    PrebuiltSave { label: "Chapter 2 — Missions 1–10", category: "Chapter 2", filename: "Chapter 2 - Missions 1-10.zip" },
-    PrebuiltSave { label: "Chapter 3 — Start", category: "Chapter 3", filename: "Chapter 3 - Start.zip" },
-    PrebuiltSave { label: "Chapter 3 — Missions 1–5", category: "Chapter 3", filename: "Chapter 3 - Missions 1-5.zip" },
-    PrebuiltSave { label: "20% Story Progress", category: "Story %", filename: "%20 Story.zip" },
-    PrebuiltSave { label: "50% Story Progress", category: "Story %", filename: "%50 Story.zip" },
-    PrebuiltSave { label: "70% Story Progress", category: "Story %", filename: "%70 Story.zip" },
-    PrebuiltSave { label: "100% Story Complete", category: "Story %", filename: "%100 Story.zip" },
-    PrebuiltSave { label: "Modded Starter — Maxed Everything", category: "Sandbox / Test", filename: "Modded Starter - Maxed Everything!!!!.zip" },
+    PrebuiltSave { label: "Early Game — Safehouse Start", category: "Early Game", filename: "Chapter 1 - Jason House.zip" },
+    PrebuiltSave { label: "Early Game — Act 1 Complete", category: "Early Game", filename: "Chapter 1 - Missions 1-19.zip" },
+    PrebuiltSave { label: "Mid Game — Free Roam Unlocked", category: "Mid Game", filename: "Chapter 2 - Can control both characters.zip" },
+    PrebuiltSave { label: "Mid Game — Act 2 Progress", category: "Mid Game", filename: "Chapter 2 - Missions 1-10.zip" },
+    PrebuiltSave { label: "Late Game — Act 3 Start", category: "Late Game", filename: "Chapter 3 - Start.zip" },
+    PrebuiltSave { label: "Late Game — Act 3 Progress", category: "Late Game", filename: "Chapter 3 - Missions 1-5.zip" },
+    PrebuiltSave { label: "20% Campaign Progress", category: "Progress %", filename: "%20 Story.zip" },
+    PrebuiltSave { label: "50% Campaign Progress", category: "Progress %", filename: "%50 Story.zip" },
+    PrebuiltSave { label: "70% Campaign Progress", category: "Progress %", filename: "%70 Story.zip" },
+    PrebuiltSave { label: "100% Campaign Complete", category: "Progress %", filename: "%100 Story.zip" },
+    PrebuiltSave { label: "Sandbox Starter — Maxed Profile", category: "Sandbox", filename: "Modded Starter - Maxed Everything!!!!.zip" },
 ];
 
 pub fn prebuilt_cache_dir(cfg: &AppConfig) -> PathBuf {
@@ -600,7 +601,7 @@ pub fn install_prebuilt_save(cfg: &AppConfig, save: &PrebuiltSave) -> Result<(St
     // 1. Download into <install_dir>/prebuilt-saves/ if not already cached (before touching live saves)
     let cache_dir = prebuilt_cache_dir(cfg);
     fs::create_dir_all(&cache_dir).map_err(|e| format!("Create prebuilt-saves dir: {e}"))?;
-    let zip_path = cache_dir.join(save.filename);
+    let zip_path = cache_dir.join(format!("{}.zip", sanitize_slug(save.label)));
     if !zip_path.is_file() || fs::metadata(&zip_path).map_or(0, |m| m.len()) == 0 {
         let encoded = url_encode_filename(save.filename);
         let url = format!("https://raw.githubusercontent.com/isaac-btw/AmericasLauncher/main/saves/{encoded}");
