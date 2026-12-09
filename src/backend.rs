@@ -838,6 +838,34 @@ fn prepare_wine_prefix(cfg: &AppConfig, tx: &Sender<LogEntry>) {
             push_log(tx, LogKind::Setup, format!("Synced {total} Proton DXVK/VKD3D/NVAPI DLLs into prefix."));
         }
     }
+
+    // Report Windows 11 to larp.exe once per prefix so AMD FidelityFX FSR Frame Generation
+    // initializes cleanly under Proton (fixes FidelityFX error 6 on default Win10 version).
+    let win11_marker = pfx.join(".infinite_win11");
+    let skip_win11 = std::env::var("LARP_WIN11").is_ok_and(|v| v.trim() == "0");
+    if !skip_win11 && !win11_marker.exists() {
+        let status = Command::new(&cfg.linux.wine_binary)
+            .args([
+                "reg",
+                "add",
+                r"HKCU\Software\Wine\AppDefaults\larp.exe",
+                "/v",
+                "Version",
+                "/t",
+                "REG_SZ",
+                "/d",
+                "win11",
+                "/f",
+            ])
+            .env("WINEPREFIX", pfx)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if status.is_ok_and(|s| s.success()) {
+            let _ = std::fs::write(&win11_marker, b"win11\n");
+            push_log(tx, LogKind::Setup, "Configured Wine prefix to report Windows 11 for larp.exe (AMD FSR FG fix).");
+        }
+    }
 }
 
 /// Starts the game through the layer and waits for it to end.

@@ -669,27 +669,30 @@ pub fn gradient_v(painter: &egui::Painter, rect: Rect, top: Color32, bottom: Col
 }
 
 /// Real multi-pass outer glow (like CSS `box-shadow: 0 0 22px rgba(col, alpha)`).
+/// Draws a rich, silky-smooth Gaussian-feathered outer glow with zero banding lines.
 pub fn draw_outer_glow(painter: &egui::Painter, rect: Rect, radius: u8, col: Color32, strength: f32) {
     if strength <= 0.01 {
         return;
     }
-    let layers: [(f32, f32); 5] = [
-        (12.0, 0.045),
-        (8.5, 0.08),
-        (5.5, 0.13),
-        (3.0, 0.19),
-        (1.2, 0.26),
-    ];
-    for (expand, base_a) in layers {
-        let a = (base_a * strength * 255.0).clamp(0.0, 255.0) as u8;
-        if a > 0 {
-            let r = radius.saturating_add(expand.round() as u8);
-            painter.rect_filled(
-                rect.expand(expand),
-                CornerRadius::same(r),
-                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), a),
-            );
-        }
+    let outer_a = (strength * 155.0).clamp(0.0, 215.0) as u8;
+    let inner_a = (strength * 210.0).clamp(0.0, 245.0) as u8;
+    if outer_a > 0 {
+        let outer = egui::epaint::Shadow {
+            offset: [0, 0],
+            blur: 28,
+            spread: 4,
+            color: Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), outer_a),
+        };
+        painter.add(outer.as_shape(rect, CornerRadius::same(radius)));
+    }
+    if inner_a > 0 {
+        let inner = egui::epaint::Shadow {
+            offset: [0, 0],
+            blur: 12,
+            spread: 1,
+            color: Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), inner_a),
+        };
+        painter.add(inner.as_shape(rect, CornerRadius::same(radius)));
     }
 }
 

@@ -33,9 +33,9 @@ impl ReadinessTier {
 
     pub fn preset(self) -> PerfPreset {
         match self {
-            Self::Ultra4kRt => PerfPreset::FourK60RtQuality,
-            Self::Target4kRt => PerfPreset::FourK60RtPerf,
-            Self::QhdRt => PerfPreset::Qhd60Rt,
+            Self::Ultra4kRt => PerfPreset::FourKQuality,
+            Self::Target4kRt => PerfPreset::FourKPerformance,
+            Self::QhdRt => PerfPreset::QhdBalanced,
             Self::Safe1080p => PerfPreset::LowVramSafe,
         }
     }

@@ -92,6 +92,9 @@ pub struct LauncherApp {
     pub prebuilt_busy: Arc<AtomicBool>,
     pub prebuilt_tx: Sender<Result<String, String>>,
     pub prebuilt_rx: Receiver<Result<String, String>>,
+    pub preset_name_input: String,
+    pub preset_panel_open: bool,
+    pub preset_status: String,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -117,11 +120,11 @@ fn hover_outline(ui: &Ui, rect: Rect, radius: u8, pal: &Palette, id: impl std::h
     let hov = ui.ctx().animate_bool_with_time(egui::Id::new(id), ui.rect_contains_pointer(rect), 0.16);
     if hov > 0.01 {
         let c = lerp_color(pal.accent_a, pal.accent_b, 0.45);
-        draw_outer_glow(ui.painter(), rect, radius, c, hov * 0.48 * pal.mix);
+        draw_outer_glow(ui.painter(), rect, radius, c, hov * 0.85 * pal.mix);
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(radius),
-            Stroke::new(1.2_f32, with_alpha(c, (hov * 185.0) as u8)),
+            Stroke::new(1.2_f32, with_alpha(c, (hov * 210.0) as u8)),
             StrokeKind::Inside,
         );
     }
@@ -143,13 +146,12 @@ fn button(ui: &mut Ui, text: &str, look: Look, size: f32, min_h: f32, radius: u8
         Look::Hero | Look::Primary => lerp_color(pal.accent_a, pal.accent_b, 0.35),
         _ => accent,
     };
-    if enabled {
+    if enabled && hov > 0.01 {
         let glow_strength = match look {
-            Look::Hero => (0.55 + hov * 0.65) * pal.mix,
-            Look::Primary => (0.35 + hov * 0.60) * pal.mix,
-            Look::Choice(true) => (0.28 + hov * 0.45) * pal.mix,
-            Look::Soft | Look::Choice(false) => hov * 0.65 * pal.mix,
-            Look::Danger => (0.25 + hov * 0.65) * pal.mix,
+            Look::Hero => hov * 1.15 * pal.mix,
+            Look::Primary => hov * 1.05 * pal.mix,
+            Look::Danger => hov * 1.05 * pal.mix,
+            Look::Choice(_) | Look::Soft => hov * 0.90 * pal.mix,
         };
         draw_outer_glow(ui.painter(), rect, radius, glow_col, glow_strength);
     }
@@ -504,6 +506,9 @@ impl LauncherApp {
             prebuilt_busy: Arc::new(AtomicBool::new(false)),
             prebuilt_tx,
             prebuilt_rx,
+            preset_name_input: String::new(),
+            preset_panel_open: false,
+            preset_status: String::new(),
         }
     }
 
@@ -628,8 +633,10 @@ impl LauncherApp {
         let pr = Rect::from_center_size(rect.center_top() + Vec2::new(0.0, 17.0), Vec2::new(w, 32.0));
         let bg_alpha = (sel_t.max(hov_t * 0.55) * 255.0) as u8;
         if bg_alpha > 0 {
-            let glow = sel_t.max(hov_t * 0.75) * 0.55 * pal.mix;
-            draw_outer_glow(ui.painter(), pr, 16, lerp_color(pal.accent_a, pal.accent_b, 0.3), glow);
+            if hov_t > 0.01 {
+                let glow = hov_t * 0.95 * pal.mix;
+                draw_outer_glow(ui.painter(), pr, 16, lerp_color(pal.accent_a, pal.accent_b, 0.3), glow);
+            }
             let base = lerp_color(pal.card_hi, pal.accent_a, sel_t * 0.38);
             let fill = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), bg_alpha);
             ui.painter().rect_filled(pr, CornerRadius::same(16), fill);
@@ -703,12 +710,18 @@ impl LauncherApp {
                 ui.add_space(16.0);
                 ui.horizontal_wrapped(|ui| {
                     if running {
-                        if button(ui, "Stop", Look::Danger, 15.0, 44.0, 22, 120.0, pal).clicked() {
+                        if button(ui, "Stop", Look::Danger, 15.0, 44.0, 22, 120.0, pal)
+                            .on_hover_text("Stop the running game process.")
+                            .clicked()
+                        {
                             backend::stop_game(&self.running, &self.log_tx);
                         }
                     } else {
                         let clicked = ui
-                            .add_enabled_ui(ready, |ui| button(ui, "Play", Look::Hero, 16.0, 44.0, 22, 134.0, pal))
+                            .add_enabled_ui(ready, |ui| {
+                                button(ui, "Play", Look::Hero, 16.0, 44.0, 22, 134.0, pal)
+                                    .on_hover_text("Launch the game with your current settings.")
+                            })
                             .inner
                             .clicked();
                         if clicked {
@@ -726,25 +739,74 @@ impl LauncherApp {
                                     self.config.save();
                                 }
                             }
-                        });
+                        })
+                        .response
+                        .on_hover_text("Profile X = higher visual targets; Profile S = lighter targets for lower VRAM.");
                     egui::ComboBox::from_id_salt("play_preset_combo")
-                        .selected_text("Quick Preset...")
-                        .width(210.0)
+                        .selected_text("Presets...")
+                        .width(200.0)
                         .show_ui(ui, |ui| {
+                            if !self.config.custom_presets.is_empty() {
+                                ui.label(RichText::new("Saved").size(11.5).color(pal.muted));
+                                let saved = self.config.custom_presets.clone();
+                                for cp in &saved {
+                                    if ui.selectable_label(false, format!("★  {}", cp.name)).clicked() {
+                                        self.config.apply_custom_preset(cp);
+                                        self.budget_text = if self.config.stream_budget == "default" { String::new() } else { self.config.stream_budget.clone() };
+                                        self.card_budget_text = if self.config.card_budget_mb == "default" { String::new() } else { self.config.card_budget_mb.clone() };
+                                        backend::write_options(&self.config);
+                                        self.config.save();
+                                        self.preset_status = format!("Loaded preset \"{}\".", cp.name);
+                                        backend::push_log(&self.log_tx, LogKind::Info, self.preset_status.clone());
+                                    }
+                                }
+                                ui.separator();
+                            }
                             for preset in PerfPreset::ALL {
                                 if ui.selectable_label(false, preset.label()).clicked() {
                                     self.config.apply_preset(preset);
-                                    self.budget_text = if self.config.stream_budget == "default" {
-                                        String::new()
-                                    } else {
-                                        self.config.stream_budget.clone()
-                                    };
+                                    self.budget_text = if self.config.stream_budget == "default" { String::new() } else { self.config.stream_budget.clone() };
+                                    self.card_budget_text = if self.config.card_budget_mb == "default" { String::new() } else { self.config.card_budget_mb.clone() };
                                     backend::write_options(&self.config);
                                     self.config.save();
-                                    backend::push_log(&self.log_tx, LogKind::Info, format!("Applied preset: {}", preset.label()));
+                                    self.preset_status = format!("Applied preset: {}", preset.label());
+                                    backend::push_log(&self.log_tx, LogKind::Info, self.preset_status.clone());
                                 }
                             }
-                        });
+                            ui.separator();
+                            if ui.selectable_label(false, "Custom (Browse file...)").clicked()
+                                && let Some(path) = rfd::FileDialog::new().add_filter("Preset JSON", &["json"]).pick_file()
+                            {
+                                match std::fs::read_to_string(&path)
+                                    .map_err(|e| e.to_string())
+                                    .and_then(|s| serde_json::from_str::<crate::config::CustomPreset>(&s).map_err(|e| e.to_string()))
+                                {
+                                    Ok(cp) => {
+                                        let name = cp.name.clone();
+                                        self.config.apply_custom_preset(&cp);
+                                        self.config.save_custom_preset(name.clone());
+                                        self.budget_text = if self.config.stream_budget == "default" { String::new() } else { self.config.stream_budget.clone() };
+                                        self.card_budget_text = if self.config.card_budget_mb == "default" { String::new() } else { self.config.card_budget_mb.clone() };
+                                        backend::write_options(&self.config);
+                                        self.config.save();
+                                        self.preset_status = format!("Loaded custom preset \"{name}\".");
+                                        backend::push_log(&self.log_tx, LogKind::Info, self.preset_status.clone());
+                                    }
+                                    Err(e) => {
+                                        self.preset_status = format!("Load failed: {e}");
+                                        backend::push_log(&self.log_tx, LogKind::Error, self.preset_status.clone());
+                                    }
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Pick a preset or browse for a saved .json preset file.");
+                    if pill(ui, if self.preset_panel_open { "Hide Presets" } else { "Save / Load Preset" }, false, pal)
+                        .on_hover_text("Save, load, delete, or import/export custom graphics presets.")
+                        .clicked()
+                    {
+                        self.preset_panel_open = !self.preset_panel_open;
+                    }
                     if !ready {
                         ui.add_space(6.0);
                         if pill(ui, "Finish setup", false, pal).clicked() {
@@ -752,6 +814,133 @@ impl LauncherApp {
                         }
                     }
                 });
+                if !self.preset_status.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(&self.preset_status).size(12.0).color(pal.success));
+                }
+                if self.preset_panel_open {
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.preset_name_input)
+                                .hint_text("Preset name (e.g. 4K Couch 60)...")
+                                .desired_width(240.0),
+                        )
+                        .on_hover_text("Name for your saved preset.");
+                        if pill(ui, "Save Current", true, pal)
+                            .on_hover_text("Save your current resolution, upscaler, FG, and VRAM settings.")
+                            .clicked()
+                        {
+                            let name = if self.preset_name_input.trim().is_empty() {
+                                format!(
+                                    "{} {}fps",
+                                    if self.config.resolution == "default" { "Default" } else { &self.config.resolution },
+                                    self.config.frame_rate
+                                )
+                            } else {
+                                self.preset_name_input.trim().to_string()
+                            };
+                            self.config.save_custom_preset(name.clone());
+                            self.config.save();
+                            self.preset_name_input.clear();
+                            self.preset_status = format!("Saved preset \"{name}\".");
+                            backend::push_log(&self.log_tx, LogKind::Info, self.preset_status.clone());
+                        }
+                        if pill(ui, "Import .json", false, pal)
+                            .on_hover_text("Load and save a preset from a .json file.")
+                            .clicked()
+                            && let Some(path) = rfd::FileDialog::new().add_filter("Preset JSON", &["json"]).pick_file()
+                        {
+                            match std::fs::read_to_string(&path)
+                                .map_err(|e| e.to_string())
+                                .and_then(|s| serde_json::from_str::<crate::config::CustomPreset>(&s).map_err(|e| e.to_string()))
+                            {
+                                Ok(cp) => {
+                                    let name = cp.name.clone();
+                                    self.config.apply_custom_preset(&cp);
+                                    self.config.save_custom_preset(name.clone());
+                                    self.budget_text = if self.config.stream_budget == "default" { String::new() } else { self.config.stream_budget.clone() };
+                                    self.card_budget_text = if self.config.card_budget_mb == "default" { String::new() } else { self.config.card_budget_mb.clone() };
+                                    backend::write_options(&self.config);
+                                    self.config.save();
+                                    self.preset_status = format!("Imported & loaded preset \"{name}\".");
+                                    backend::push_log(&self.log_tx, LogKind::Info, self.preset_status.clone());
+                                }
+                                Err(e) => {
+                                    self.preset_status = format!("Import failed: {e}");
+                                    backend::push_log(&self.log_tx, LogKind::Error, self.preset_status.clone());
+                                }
+                            }
+                        }
+                        if pill(ui, "Export .json", false, pal)
+                            .on_hover_text("Export your current settings as a shareable .json preset file.")
+                            .clicked()
+                            && let Some(dest) = rfd::FileDialog::new()
+                                .set_file_name("infinite-preset.json")
+                                .add_filter("Preset JSON", &["json"])
+                                .save_file()
+                        {
+                            let name = if self.preset_name_input.trim().is_empty() {
+                                dest.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Custom Preset".into())
+                            } else {
+                                self.preset_name_input.trim().to_string()
+                            };
+                            let snap = self.config.snapshot_custom_preset(name.clone());
+                            match serde_json::to_string_pretty(&snap).map_err(|e| e.to_string()).and_then(|j| std::fs::write(&dest, j).map_err(|e| e.to_string())) {
+                                Ok(()) => {
+                                    self.preset_status = format!("Exported preset \"{name}\" to {}.", dest.display());
+                                    backend::push_log(&self.log_tx, LogKind::Info, self.preset_status.clone());
+                                }
+                                Err(e) => {
+                                    self.preset_status = format!("Export failed: {e}");
+                                    backend::push_log(&self.log_tx, LogKind::Error, self.preset_status.clone());
+                                }
+                            }
+                        }
+                    });
+                    if !self.config.custom_presets.is_empty() {
+                        ui.add_space(6.0);
+                        let mut load_idx: Option<usize> = None;
+                        let mut del_idx: Option<usize> = None;
+                        ui.horizontal_wrapped(|ui| {
+                            for (i, cp) in self.config.custom_presets.iter().enumerate() {
+                                let tip = format!(
+                                    "{} · {} @ {} fps · {} ({}) · FG {}",
+                                    cp.profile.label(),
+                                    cp.resolution,
+                                    cp.frame_rate,
+                                    cp.upscaler.to_uppercase(),
+                                    cp.upscaler_scale,
+                                    cp.frame_generation
+                                );
+                                if choice(ui, &cp.name, false, pal).on_hover_text(tip).clicked() {
+                                    load_idx = Some(i);
+                                }
+                                if ui.small_button("×").on_hover_text("Delete this saved preset.").clicked() {
+                                    del_idx = Some(i);
+                                }
+                                ui.add_space(4.0);
+                            }
+                        });
+                        if let Some(i) = load_idx {
+                            let cp = self.config.custom_presets[i].clone();
+                            self.config.apply_custom_preset(&cp);
+                            self.budget_text = if self.config.stream_budget == "default" { String::new() } else { self.config.stream_budget.clone() };
+                            self.card_budget_text = if self.config.card_budget_mb == "default" { String::new() } else { self.config.card_budget_mb.clone() };
+                            backend::write_options(&self.config);
+                            self.config.save();
+                            self.preset_status = format!("Loaded preset \"{}\".", cp.name);
+                            backend::push_log(&self.log_tx, LogKind::Info, self.preset_status.clone());
+                        }
+                        if let Some(i) = del_idx {
+                            let removed = self.config.custom_presets.remove(i);
+                            self.config.save();
+                            self.preset_status = format!("Deleted preset \"{}\".", removed.name);
+                        }
+                    }
+                }
             });
         let hr = hero.response.rect;
         let line = Rect::from_min_max(egui::pos2(hr.left() + 26.0, hr.bottom() - 4.0), egui::pos2(hr.right() - 26.0, hr.bottom() - 2.0));
@@ -795,7 +984,10 @@ impl LauncherApp {
                         }
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if pill(ui, "Auto-Tune for My PC", true, pal).clicked() {
+                        if pill(ui, "Auto-Tune for My PC", true, pal)
+                            .on_hover_text("Picks the best resolution, upscaler, and VRAM settings for your GPU.")
+                            .clicked()
+                        {
                             let msg = self.hardware.apply_auto_tune(&mut self.config);
                             self.budget_text = if self.config.stream_budget == "default" {
                                 String::new()
@@ -945,10 +1137,10 @@ impl LauncherApp {
                         (Some(_), None) => "Reinstall",
                     }
                 };
-                if ui.add_enabled_ui(!is_installing, |ui| pill(ui, label, true, pal)).inner.clicked() {
+                if ui.add_enabled_ui(!is_installing, |ui| pill(ui, label, true, pal).on_hover_text("Download and install the latest Infinite runtime release.")).inner.clicked() {
                     self.start_install();
                 }
-                if ui.add_enabled_ui(!is_installing, |ui| pill(ui, "Install from .zip", false, pal)).inner.clicked()
+                if ui.add_enabled_ui(!is_installing, |ui| pill(ui, "Install from .zip", false, pal).on_hover_text("Install a local Infinite runtime .zip archive.")).inner.clicked()
                     && let Some(zip) = rfd::FileDialog::new().add_filter("Zip archive", &["zip"]).pick_file()
                 {
                     let cfg = self.config.clone();
@@ -957,7 +1149,7 @@ impl LauncherApp {
                     std::thread::spawn(move || backend::install_from_zip(cfg, zip, tx, busy));
                     self.tab = Tab::Logs;
                 }
-                if pill(ui, "Open folder", false, pal).clicked() {
+                if pill(ui, "Open folder", false, pal).on_hover_text("Open the Infinite runtime install folder.").clicked() {
                     let _ = std::fs::create_dir_all(&self.config.install_dir);
                     let _ = open::that(&self.config.install_dir);
                 }
@@ -1089,7 +1281,10 @@ impl LauncherApp {
                     ui.label(RichText::new("Apply a curated 4K RT preset or auto-tune directly for your detected hardware.").size(12.5).color(pal.muted));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if pill(ui, "Auto-Tune for My PC", true, pal).clicked() {
+                    if pill(ui, "Auto-Tune for My PC", true, pal)
+                        .on_hover_text("Automatically configures settings for your detected GPU and VRAM.")
+                        .clicked()
+                    {
                         let msg = self.hardware.apply_auto_tune(&mut self.config);
                         self.budget_text = if self.config.stream_budget == "default" { String::new() } else { self.config.stream_budget.clone() };
                         self.auto_tune_msg = msg.clone();
@@ -1097,18 +1292,43 @@ impl LauncherApp {
                         changed = true;
                     }
                     egui::ComboBox::from_id_salt("gfx_preset_combo")
-                        .selected_text("Apply Preset...")
-                        .width(230.0)
+                        .selected_text("Presets...")
+                        .width(200.0)
                         .show_ui(ui, |ui| {
                             for preset in PerfPreset::ALL {
                                 if ui.selectable_label(false, preset.label()).clicked() {
                                     self.config.apply_preset(preset);
                                     self.budget_text = if self.config.stream_budget == "default" { String::new() } else { self.config.stream_budget.clone() };
+                                    self.card_budget_text = if self.config.card_budget_mb == "default" { String::new() } else { self.config.card_budget_mb.clone() };
                                     backend::push_log(&self.log_tx, LogKind::Info, format!("Applied preset: {}", preset.label()));
                                     changed = true;
                                 }
                             }
-                        });
+                            ui.separator();
+                            if ui.selectable_label(false, "Custom (Browse file...)").clicked()
+                                && let Some(path) = rfd::FileDialog::new().add_filter("Preset JSON", &["json"]).pick_file()
+                            {
+                                match std::fs::read_to_string(&path)
+                                    .map_err(|e| e.to_string())
+                                    .and_then(|s| serde_json::from_str::<crate::config::CustomPreset>(&s).map_err(|e| e.to_string()))
+                                {
+                                    Ok(cp) => {
+                                        let name = cp.name.clone();
+                                        self.config.apply_custom_preset(&cp);
+                                        self.config.save_custom_preset(name.clone());
+                                        self.budget_text = if self.config.stream_budget == "default" { String::new() } else { self.config.stream_budget.clone() };
+                                        self.card_budget_text = if self.config.card_budget_mb == "default" { String::new() } else { self.config.card_budget_mb.clone() };
+                                        backend::push_log(&self.log_tx, LogKind::Info, format!("Loaded custom preset \"{name}\"."));
+                                        changed = true;
+                                    }
+                                    Err(e) => {
+                                        backend::push_log(&self.log_tx, LogKind::Error, format!("Load preset failed: {e}"));
+                                    }
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Pick a preset or browse for a saved .json preset file.");
                 });
             });
         });
@@ -1119,7 +1339,8 @@ impl LauncherApp {
             ui.label(RichText::new("Display, Upscaling & Frame Generation").size(16.0).color(pal.text));
             ui.add_space(8.0);
             egui::Grid::new("gfx_grid").num_columns(4).spacing([18.0, 12.0]).show(ui, |ui| {
-                ui.label(RichText::new("Frame rate target").color(pal.muted));
+                ui.label(RichText::new("Frame rate target").color(pal.muted))
+                    .on_hover_text("Target FPS cap (30/40/60). Lower caps steady frame pacing.");
                 egui::ComboBox::from_id_salt("gfx_fps")
                     .selected_text(format!("{} fps", self.config.frame_rate))
                     .width(180.0)
@@ -1130,9 +1351,12 @@ impl LauncherApp {
                                 changed = true;
                             }
                         }
-                    });
+                    })
+                    .response
+                    .on_hover_text("Target FPS cap (30/40/60). Lower caps steady frame pacing.");
 
-                ui.label(RichText::new("Output resolution").color(pal.muted));
+                ui.label(RichText::new("Output resolution").color(pal.muted))
+                    .on_hover_text("Display resolution the game window renders to.");
                 let res_txt = if self.config.resolution == "default" { "Game default" } else { &self.config.resolution };
                 egui::ComboBox::from_id_salt("gfx_res")
                     .selected_text(res_txt)
@@ -1145,10 +1369,13 @@ impl LauncherApp {
                                 changed = true;
                             }
                         }
-                    });
+                    })
+                    .response
+                    .on_hover_text("Display resolution the game window renders to.");
                 ui.end_row();
 
-                ui.label(RichText::new("Upscaler").color(pal.muted));
+                ui.label(RichText::new("Upscaler").color(pal.muted))
+                    .on_hover_text("DLSS (NVIDIA), FSR (AMD/any GPU), or Off (game's built-in TAA).");
                 egui::ComboBox::from_id_salt("gfx_upscaler")
                     .selected_text(self.config.upscaler.to_uppercase())
                     .width(180.0)
@@ -1159,9 +1386,12 @@ impl LauncherApp {
                                 changed = true;
                             }
                         }
-                    });
+                    })
+                    .response
+                    .on_hover_text("DLSS (NVIDIA), FSR (AMD/any GPU), or Off (game's built-in TAA).");
 
-                ui.label(RichText::new("Upscaler quality").color(pal.muted));
+                ui.label(RichText::new("Upscaler quality").color(pal.muted))
+                    .on_hover_text("Internal render scale before upscaling. Lower = higher FPS.");
                 fn scale_label(s: &str) -> &str {
                     match s {
                         "default" => "Default",
@@ -1183,10 +1413,13 @@ impl LauncherApp {
                                 changed = true;
                             }
                         }
-                    });
+                    })
+                    .response
+                    .on_hover_text("Internal render scale before upscaling. Lower = higher FPS.");
                 ui.end_row();
 
-                ui.label(RichText::new("Frame generation").color(pal.muted));
+                ui.label(RichText::new("Frame generation").color(pal.muted))
+                    .on_hover_text("Adds generated frames (2x-4x) for smoother motion. Needs DLSS or FSR.");
                 let fg_txt = if self.config.frame_generation == "off" { "Off" } else { &self.config.frame_generation };
                 egui::ComboBox::from_id_salt("gfx_fg")
                     .selected_text(fg_txt)
@@ -1199,9 +1432,12 @@ impl LauncherApp {
                                 changed = true;
                             }
                         }
-                    });
+                    })
+                    .response
+                    .on_hover_text("Adds generated frames (2x-4x) for smoother motion. Needs DLSS or FSR.");
 
-                ui.label(RichText::new("NVIDIA Reflex").color(pal.muted));
+                ui.label(RichText::new("NVIDIA Reflex").color(pal.muted))
+                    .on_hover_text("Cuts input lag on NVIDIA GPUs. Boost also keeps GPU clocks high.");
                 fn rf_label(s: &str) -> &str {
                     match s {
                         "default" => "Default",
@@ -1221,10 +1457,13 @@ impl LauncherApp {
                                 changed = true;
                             }
                         }
-                    });
+                    })
+                    .response
+                    .on_hover_text("Cuts input lag on NVIDIA GPUs. Boost also keeps GPU clocks high.");
                 ui.end_row();
 
-                ui.label(RichText::new("Texture detail").color(pal.muted));
+                ui.label(RichText::new("Texture detail").color(pal.muted))
+                    .on_hover_text("Lowers streamed texture resolution to save VRAM on 8-12GB GPUs.");
                 let tex_txt = TEXTURE_DETAILS
                     .iter()
                     .find(|(v, _)| *v == self.config.texture_detail)
@@ -1239,9 +1478,12 @@ impl LauncherApp {
                                 changed = true;
                             }
                         }
-                    });
+                    })
+                    .response
+                    .on_hover_text("Lowers streamed texture resolution to save VRAM on 8-12GB GPUs.");
 
-                ui.label(RichText::new("Descriptor stripes").color(pal.muted));
+                ui.label(RichText::new("Descriptor stripes").color(pal.muted))
+                    .on_hover_text("Parallelizes descriptor heap locks to cut CPU stutter. Keep at 1024 hashed.");
                 let stripe_label = |m: u8| match m {
                     0 => "Legacy (64)",
                     1 => "1024 hashed (Recommended)",
@@ -1257,10 +1499,13 @@ impl LauncherApp {
                                 changed = true;
                             }
                         }
-                    });
+                    })
+                    .response
+                    .on_hover_text("Parallelizes descriptor heap locks to cut CPU stutter. Keep at 1024 hashed.");
                 ui.end_row();
 
-                ui.label(RichText::new("Owned add-ons").color(pal.muted));
+                ui.label(RichText::new("Owned add-ons").color(pal.muted))
+                    .on_hover_text("Select which DLC / expansion packs you own.");
                 egui::ComboBox::from_id_salt("gfx_addons")
                     .selected_text(self.config.licenses.label())
                     .width(180.0)
@@ -1271,16 +1516,27 @@ impl LauncherApp {
                                 changed = true;
                             }
                         }
-                    });
+                    })
+                    .response
+                    .on_hover_text("Select which DLC / expansion packs you own.");
 
-                ui.label(RichText::new("Stream / Card MB").color(pal.muted));
+                ui.label(RichText::new("Stream / Card MB").color(pal.muted))
+                    .on_hover_text("Optional VRAM caps (MB) for asset streaming and total GPU memory. Leave blank for auto.");
                 ui.horizontal(|ui| {
-                    if ui.add(egui::TextEdit::singleline(&mut self.budget_text).hint_text("stream").desired_width(82.0)).changed() {
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut self.budget_text).hint_text("stream").desired_width(82.0))
+                        .on_hover_text("Streaming texture budget in MB (blank = auto).")
+                        .changed()
+                    {
                         let t = self.budget_text.trim();
                         self.config.stream_budget = if t.is_empty() || t.parse::<u32>().is_err() { "default".into() } else { t.to_string() };
                         changed = true;
                     }
-                    if ui.add(egui::TextEdit::singleline(&mut self.card_budget_text).hint_text("card").desired_width(82.0)).changed() {
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut self.card_budget_text).hint_text("card").desired_width(82.0))
+                        .on_hover_text("Total GPU VRAM budget cap in MB (blank = auto).")
+                        .changed()
+                    {
                         let t = self.card_budget_text.trim();
                         self.config.card_budget_mb = if t.is_empty() || t.parse::<u32>().is_err() { "default".into() } else { t.to_string() };
                         changed = true;
@@ -1292,12 +1548,14 @@ impl LauncherApp {
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 changed |= toggle_switch(ui, &mut self.config.heap_ahead, animated, pal);
-                ui.label(RichText::new("Pre-warm VRAM & upload heaps ahead of world load (LARP_HEAP_AHEAD)").size(13.5).color(pal.text));
+                ui.label(RichText::new("Pre-warm VRAM & upload heaps ahead of world load (LARP_HEAP_AHEAD)").size(13.5).color(pal.text))
+                    .on_hover_text("Pre-allocates GPU heaps in the background to eliminate world-loading hitches.");
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 changed |= toggle_switch(ui, &mut self.config.intro, animated, pal);
-                ui.label(RichText::new("Play intro video on startup").size(13.5).color(pal.text));
+                ui.label(RichText::new("Play intro video on startup").size(13.5).color(pal.text))
+                    .on_hover_text("Off skips intro logos straight to the main menu.");
             });
         });
         ui.add_space(10.0);
@@ -1628,20 +1886,24 @@ impl LauncherApp {
         heading(ui, "Controls", "Gamepads work out of the box. Mouse and keyboard play through bindings.ini.", pal);
         card().fill(pal.card).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            if ui.checkbox(&mut self.config.mouse_keyboard, "Enable mouse and keyboard").changed() {
+            if ui
+                .checkbox(&mut self.config.mouse_keyboard, "Enable mouse and keyboard")
+                .on_hover_text("Enables native mouse & keyboard gameplay using bindings.ini.")
+                .changed()
+            {
                 self.config.save();
             }
             ui.add_space(6.0);
             ui.add(egui::TextEdit::multiline(&mut self.bindings_text).desired_rows(18).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if pill(ui, "Save", true, pal).clicked() {
+                if pill(ui, "Save", true, pal).on_hover_text("Write your edited keybindings to bindings.ini.").clicked() {
                     match backend::write_bindings(&self.config, &self.bindings_text) {
                         Ok(()) => backend::push_log(&self.log_tx, LogKind::Info, "bindings.ini saved."),
                         Err(e) => backend::push_log(&self.log_tx, LogKind::Error, format!("Save failed: {e}")),
                     }
                 }
-                if pill(ui, "Reset to defaults", false, pal).clicked() {
+                if pill(ui, "Reset to defaults", false, pal).on_hover_text("Restore stock mouse & keyboard bindings.").clicked() {
                     self.bindings_text = backend::default_bindings().to_string();
                 }
             });
@@ -1652,10 +1914,12 @@ impl LauncherApp {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Logs & Diagnostics").size(24.0).color(pal.text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if pill(ui, "Clear", false, pal).clicked() {
+                if pill(ui, "Clear", false, pal).on_hover_text("Clear the live log view.").clicked() {
                     self.logs.clear();
                 }
-                if pill(ui, "Export Bundle", true, pal).clicked()
+                if pill(ui, "Export Bundle", true, pal)
+                    .on_hover_text("Save a redacted .zip with logs and config for bug reports.")
+                    .clicked()
                     && let Some(dest) = rfd::FileDialog::new()
                         .set_file_name("infinite-diagnostics.zip")
                         .add_filter("Zip archive", &["zip"])
@@ -1666,7 +1930,7 @@ impl LauncherApp {
                         Err(e) => backend::push_log(&self.log_tx, LogKind::Error, format!("Diagnostic export failed: {e}")),
                     }
                 }
-                if pill(ui, "Copy", false, pal).clicked() {
+                if pill(ui, "Copy", false, pal).on_hover_text("Copy all visible log lines to clipboard.").clicked() {
                     let text: String = self
                         .logs
                         .iter()
@@ -1735,7 +1999,8 @@ impl LauncherApp {
                         }
                         changed = true;
                     }
-                    ui.label(RichText::new("Master OLED Black").size(14.5).color(pal.text));
+                    ui.label(RichText::new("Master OLED Black").size(14.5).color(pal.text))
+                        .on_hover_text("Pure #000000 background with no wallpaper for OLED screens.");
                     ui.label(RichText::new("(true #000000 background, no wallpaper or haze)").size(12.0).color(pal.muted));
                 });
 
@@ -1790,7 +2055,8 @@ impl LauncherApp {
                 // --- 2. Dynamic Material You (Monet) / Accent Theme ---
                 ui.horizontal(|ui| {
                     changed |= toggle_switch(ui, &mut self.config.theme.monet_enabled, animated, pal);
-                    ui.label(RichText::new("Dynamic Material You (Monet)").size(14.0).color(pal.text));
+                    ui.label(RichText::new("Dynamic Material You (Monet)").size(14.0).color(pal.text))
+                        .on_hover_text("Automatically matches launcher accent colors to your wallpaper.");
                     ui.label(RichText::new("(auto-extracts colors from any wallpaper)").size(12.0).color(pal.muted));
                 });
                 ui.add_space(8.0);
@@ -1884,7 +2150,8 @@ impl LauncherApp {
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     changed |= toggle_switch(ui, &mut self.config.theme.animations, animated, pal);
-                    ui.label(RichText::new("Launcher animations").size(13.5).color(pal.text));
+                    ui.label(RichText::new("Launcher animations").size(13.5).color(pal.text))
+                        .on_hover_text("Smooth hover glows and transitions. Turn off for 0% idle GPU usage.");
                     ui.label(RichText::new("(off = 0% idle GPU)").size(12.0).color(pal.muted));
                 });
             });
@@ -1921,20 +2188,26 @@ impl LauncherApp {
                 ui.add_space(6.0);
                 let cache_mb = self.cached_cache_mb;
                 ui.horizontal_wrapped(|ui| {
-                    if pill(ui, &format!("Clear all caches ({cache_mb} MB)"), false, pal).clicked() {
+                    if pill(ui, &format!("Clear all caches ({cache_mb} MB)"), false, pal)
+                        .on_hover_text("Delete shader, pipeline, and driver caches to fix visual glitches.")
+                        .clicked()
+                    {
                         backend::clear_shader_cache(&self.config, &self.log_tx);
                         self.refresh_disk_state();
                     }
-                    if pill(ui, "Apply NVIDIA profile", false, pal).clicked() {
+                    if pill(ui, "Apply NVIDIA profile", false, pal)
+                        .on_hover_text("Applies recommended NVIDIA driver settings for Infinite.")
+                        .clicked()
+                    {
                         let cfg = self.config.clone();
                         let tx = self.log_tx.clone();
                         std::thread::spawn(move || backend::run_nvprofile(cfg, tx));
                         self.tab = Tab::Logs;
                     }
-                    if pill(ui, "Open game log", false, pal).clicked() {
+                    if pill(ui, "Open game log", false, pal).on_hover_text("Open the game logs folder.").clicked() {
                         let _ = open::that(self.config.install_dir.join("logs"));
                     }
-                    if pill(ui, "Open data folder", false, pal).clicked() {
+                    if pill(ui, "Open data folder", false, pal).on_hover_text("Open the saves and runtime data folder.").clicked() {
                         let d = self.config.install_dir.join("data");
                         let _ = std::fs::create_dir_all(&d);
                         let _ = open::that(d);
@@ -1979,23 +2252,23 @@ impl LauncherApp {
                     ui.label(RichText::new("Wine / VKD3D-Proton").size(16.0).color(pal.text));
                     ui.add_space(4.0);
                     egui::Grid::new("lin").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
-                        ui.label("Wine binary");
+                        ui.label("Wine binary").on_hover_text("Path to Proton or Wine executable used to run Infinite.");
                         if ui.text_edit_singleline(&mut self.config.linux.wine_binary).changed() {
                             self.wine_ok = backend::wine_available(&self.config.linux.wine_binary);
                             changed = true;
                         }
                         ui.end_row();
-                        ui.label("WINEPREFIX");
+                        ui.label("WINEPREFIX").on_hover_text("Isolated Wine prefix folder for Infinite.");
                         let mut s = self.config.linux.wine_prefix.to_string_lossy().into_owned();
                         if ui.text_edit_singleline(&mut s).changed() {
                             self.config.linux.wine_prefix = PathBuf::from(s);
                             changed = true;
                         }
                         ui.end_row();
-                        ui.label("VKD3D_CONFIG");
+                        ui.label("VKD3D_CONFIG").on_hover_text("VKD3D-Proton flags (dxr,dxr11 enables ray tracing on Linux).");
                         changed |= ui.text_edit_singleline(&mut self.config.linux.vkd3d_config).changed();
                         ui.end_row();
-                        ui.label("Reflex");
+                        ui.label("Reflex").on_hover_text("Disables Reflex under Wine to prevent ~45ms Vulkan sync stalls.");
                         changed |= ui.checkbox(&mut self.config.linux.disable_reflex, "Off under Wine (avoids latency stalls)").changed();
                         ui.end_row();
                     });

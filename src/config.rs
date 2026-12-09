@@ -143,8 +143,47 @@ pub struct AppConfig {
     pub auto_update: bool,
     pub custom_args: String,
     pub custom_env: String,
+    pub custom_presets: Vec<CustomPreset>,
     pub theme: ThemeSettings,
     pub linux: LinuxConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomPreset {
+    pub name: String,
+    pub profile: Profile,
+    pub frame_rate: u32,
+    pub resolution: String,
+    pub upscaler: String,
+    pub upscaler_scale: String,
+    pub frame_generation: String,
+    pub reflex: String,
+    pub texture_detail: String,
+    pub stream_budget: String,
+    pub card_budget_mb: String,
+    pub heap_ahead: bool,
+    pub descriptor_stripes: u8,
+}
+
+impl Default for CustomPreset {
+    fn default() -> Self {
+        Self {
+            name: "My Preset".to_string(),
+            profile: Profile::X,
+            frame_rate: 60,
+            resolution: "default".to_string(),
+            upscaler: "auto".to_string(),
+            upscaler_scale: "default".to_string(),
+            frame_generation: "off".to_string(),
+            reflex: "default".to_string(),
+            texture_detail: "default".to_string(),
+            stream_budget: "default".to_string(),
+            card_budget_mb: "default".to_string(),
+            heap_ahead: true,
+            descriptor_stripes: 1,
+        }
+    }
 }
 
 impl Default for AppConfig {
@@ -172,6 +211,7 @@ impl Default for AppConfig {
             auto_update: false,
             custom_args: String::new(),
             custom_env: String::new(),
+            custom_presets: Vec::new(),
             theme: ThemeSettings::default(),
             linux: LinuxConfig::default(),
         }
@@ -180,26 +220,32 @@ impl Default for AppConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PerfPreset {
-    FourK60RtPerf,
-    FourK60RtQuality,
-    Qhd60Rt,
+    FourKQuality,
+    FourKPerformance,
+    Ultrawide1440,
+    QhdBalanced,
+    FhdHighFps,
     LowVramSafe,
 }
 
 impl PerfPreset {
-    pub const ALL: [Self; 4] = [
-        Self::FourK60RtPerf,
-        Self::FourK60RtQuality,
-        Self::Qhd60Rt,
+    pub const ALL: [Self; 6] = [
+        Self::FourKQuality,
+        Self::FourKPerformance,
+        Self::Ultrawide1440,
+        Self::QhdBalanced,
+        Self::FhdHighFps,
         Self::LowVramSafe,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::FourK60RtPerf => "4K 60fps RT (DLSS Perf + FG 2x)",
-            Self::FourK60RtQuality => "4K 60fps Sharp (DLSS Quality + FG 2x)",
-            Self::Qhd60Rt => "1440p 60fps RT (DLSS Quality)",
-            Self::LowVramSafe => "Low-VRAM Safe Mode",
+            Self::FourKQuality => "4K Quality",
+            Self::FourKPerformance => "4K Performance",
+            Self::Ultrawide1440 => "Ultrawide 1440p",
+            Self::QhdBalanced => "1440p Balanced",
+            Self::FhdHighFps => "1080p High FPS",
+            Self::LowVramSafe => "Low VRAM Safe",
         }
     }
 }
@@ -210,8 +256,18 @@ impl AppConfig {
         self.frame_rate = 60;
         self.heap_ahead = true;
         self.descriptor_stripes = 1;
+        self.card_budget_mb = "default".into();
         match preset {
-            PerfPreset::FourK60RtPerf => {
+            PerfPreset::FourKQuality => {
+                self.resolution = "3840x2160".into();
+                self.upscaler = "auto".into();
+                self.upscaler_scale = "quality".into();
+                self.frame_generation = "2x".into();
+                self.reflex = "boost".into();
+                self.texture_detail = "default".into();
+                self.stream_budget = "default".into();
+            }
+            PerfPreset::FourKPerformance => {
                 self.resolution = "3840x2160".into();
                 self.upscaler = "auto".into();
                 self.upscaler_scale = "performance".into();
@@ -220,8 +276,8 @@ impl AppConfig {
                 self.texture_detail = "default".into();
                 self.stream_budget = "default".into();
             }
-            PerfPreset::FourK60RtQuality => {
-                self.resolution = "3840x2160".into();
+            PerfPreset::Ultrawide1440 => {
+                self.resolution = "3440x1440".into();
                 self.upscaler = "auto".into();
                 self.upscaler_scale = "quality".into();
                 self.frame_generation = "2x".into();
@@ -229,7 +285,7 @@ impl AppConfig {
                 self.texture_detail = "default".into();
                 self.stream_budget = "default".into();
             }
-            PerfPreset::Qhd60Rt => {
+            PerfPreset::QhdBalanced => {
                 self.resolution = "2560x1440".into();
                 self.upscaler = "auto".into();
                 self.upscaler_scale = "quality".into();
@@ -238,7 +294,17 @@ impl AppConfig {
                 self.texture_detail = "default".into();
                 self.stream_budget = "default".into();
             }
+            PerfPreset::FhdHighFps => {
+                self.resolution = "1920x1080".into();
+                self.upscaler = "auto".into();
+                self.upscaler_scale = "native".into();
+                self.frame_generation = "off".into();
+                self.reflex = "boost".into();
+                self.texture_detail = "default".into();
+                self.stream_budget = "default".into();
+            }
             PerfPreset::LowVramSafe => {
+                self.profile = Profile::S;
                 self.resolution = "1920x1080".into();
                 self.upscaler = "auto".into();
                 self.upscaler_scale = "balanced".into();
@@ -249,6 +315,52 @@ impl AppConfig {
                 self.heap_ahead = false;
             }
         }
+    }
+
+    pub fn snapshot_custom_preset(&self, name: String) -> CustomPreset {
+        CustomPreset {
+            name,
+            profile: self.profile,
+            frame_rate: self.frame_rate,
+            resolution: self.resolution.clone(),
+            upscaler: self.upscaler.clone(),
+            upscaler_scale: self.upscaler_scale.clone(),
+            frame_generation: self.frame_generation.clone(),
+            reflex: self.reflex.clone(),
+            texture_detail: self.texture_detail.clone(),
+            stream_budget: self.stream_budget.clone(),
+            card_budget_mb: self.card_budget_mb.clone(),
+            heap_ahead: self.heap_ahead,
+            descriptor_stripes: self.descriptor_stripes,
+        }
+    }
+
+    pub fn save_custom_preset(&mut self, name: String) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let snap = self.snapshot_custom_preset(trimmed.to_string());
+        if let Some(existing) = self.custom_presets.iter_mut().find(|p| p.name.eq_ignore_ascii_case(trimmed)) {
+            *existing = snap;
+        } else {
+            self.custom_presets.push(snap);
+        }
+    }
+
+    pub fn apply_custom_preset(&mut self, preset: &CustomPreset) {
+        self.profile = preset.profile;
+        self.frame_rate = preset.frame_rate;
+        self.resolution = preset.resolution.clone();
+        self.upscaler = preset.upscaler.clone();
+        self.upscaler_scale = preset.upscaler_scale.clone();
+        self.frame_generation = preset.frame_generation.clone();
+        self.reflex = preset.reflex.clone();
+        self.texture_detail = preset.texture_detail.clone();
+        self.stream_budget = preset.stream_budget.clone();
+        self.card_budget_mb = preset.card_budget_mb.clone();
+        self.heap_ahead = preset.heap_ahead;
+        self.descriptor_stripes = preset.descriptor_stripes;
     }
 }
 
