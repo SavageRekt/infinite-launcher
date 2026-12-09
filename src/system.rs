@@ -134,9 +134,14 @@ fn detect_ram_gb() -> Option<u64> {
 
 fn detect_gpu() -> (String, u64) {
     // 1. Try nvidia-smi (works on both Linux and Windows with NVIDIA drivers)
-    if let Ok(out) = Command::new("nvidia-smi")
-        .args(["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"])
-        .output()
+    let mut smi = Command::new("nvidia-smi");
+    smi.args(["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        smi.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    if let Ok(out) = smi.output()
         && out.status.success()
     {
         let text = String::from_utf8_lossy(&out.stdout);
