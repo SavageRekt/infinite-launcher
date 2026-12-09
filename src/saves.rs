@@ -249,6 +249,71 @@ fn sanitize_slug(name: &str) -> String {
     if trimmed.is_empty() { "snapshot".to_string() } else { trimmed.chars().take(32).collect() }
 }
 
+fn unique_backup_id(bdir: &Path, base_id: &str) -> String {
+    if !bdir.join(format!("{base_id}.zip")).exists() {
+        return base_id.to_string();
+    }
+    for n in 2..=999 {
+        let candidate = format!("{base_id}-{n}");
+        if !bdir.join(format!("{candidate}.zip")).exists() {
+            return candidate;
+        }
+    }
+    format!("{base_id}-{}", std::process::id())
+}
+
+/// Recursively locates a `saves` directory inside an extracted zip staging root,
+/// supporting both top-level `saves/` and nested layouts like `data/<title_id>/saves/`.
+fn find_nested_saves_dir(root: &Path) -> Option<PathBuf> {
+    let direct = root.join("saves");
+    if direct.is_dir() {
+        return Some(direct);
+    }
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((root.to_path_buf(), 0usize));
+    while let Some((dir, depth)) = queue.pop_front() {
+        if depth >= 4 {
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("saves")) {
+                    return Some(p);
+                }
+                queue.push_back((p, depth + 1));
+            }
+        }
+    }
+    None
+}
+
+/// Replaces `target` with `replacement` safely: moves `target` aside to a sibling `.prev`
+/// directory first and rolls back automatically if the move fails (critical on Windows
+/// where AV/Explorer may briefly lock a folder).
+fn swap_dir_safely(replacement: &Path, target: &Path) -> Result<(), String> {
+    let prev = target.with_file_name(format!(
+        ".{}.prev",
+        target.file_name().and_then(|n| n.to_str()).unwrap_or("saves")
+    ));
+    let _ = fs::remove_dir_all(&prev);
+    let had_target = target.exists();
+    if had_target {
+        fs::rename(target, &prev).map_err(|e| format!("Move existing {} aside: {e}", target.display()))?;
+    }
+    if let Err(e) = fs::rename(replacement, target) {
+        if had_target {
+            let _ = fs::rename(&prev, target);
+        }
+        return Err(format!("Install {}: {e}", target.display()));
+    }
+    if had_target {
+        let _ = fs::remove_dir_all(&prev);
+    }
+    Ok(())
+}
+
 /// Creates a named save snapshot zip + metadata JSON in `<install_dir>/save-backups/`.
 pub fn create_backup(
     cfg: &AppConfig,
@@ -268,7 +333,7 @@ pub fn create_backup(
     let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
     let created_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let clean_name = if name.trim().is_empty() { format!("Snapshot {stamp}") } else { name.trim().to_string() };
-    let id = format!("{stamp}-{}", sanitize_slug(&clean_name));
+    let id = unique_backup_id(&bdir, &format!("{stamp}-{}", sanitize_slug(&clean_name)));
     let zip_path = bdir.join(format!("{id}.zip"));
 
     let file = fs::File::create(&zip_path).map_err(|e| format!("Create backup zip: {e}"))?;
@@ -345,21 +410,18 @@ pub fn restore_backup(cfg: &AppConfig, backup: &SaveBackup) -> Result<String, St
         }
     }
 
-    // Swap staged saves/ into live saves/
-    let staged_saves = staging.join("saves");
-    if staged_saves.is_dir() {
-        if saves_dir.exists() {
-            fs::remove_dir_all(&saves_dir).map_err(|e| format!("Clear old saves: {e}"))?;
-        }
-        fs::rename(&staged_saves, &saves_dir).map_err(|e| format!("Move restored saves: {e}"))?;
-    }
+    // Swap staged saves/ into live saves/ (supporting both top-level and nested saves/ folders)
+    let Some(staged_saves) = find_nested_saves_dir(&staging) else {
+        let _ = fs::remove_dir_all(&staging);
+        return Err("Backup archive does not contain a 'saves/' folder".to_string());
+    };
+    fs::create_dir_all(&title_dir).map_err(|e| e.to_string())?;
+    swap_dir_safely(&staged_saves, &saves_dir)?;
+
     let staged_storage = staging.join("storage");
     if staged_storage.is_dir() {
         let storage_dir = title_dir.join("storage");
-        if storage_dir.exists() {
-            let _ = fs::remove_dir_all(&storage_dir);
-        }
-        let _ = fs::rename(&staged_storage, &storage_dir);
+        let _ = swap_dir_safely(&staged_storage, &storage_dir);
     }
     let staged_ini = staging.join("settings.ini");
     if staged_ini.is_file() {
@@ -388,9 +450,10 @@ pub fn import_zip_backup(cfg: &AppConfig, src_zip: &Path, label: &str) -> Result
     let f = fs::File::open(src_zip).map_err(|e| format!("Open zip: {e}"))?;
     let archive = zip::ZipArchive::new(f).map_err(|e| format!("Invalid zip archive: {e}"))?;
     let has_saves = (0..archive.len()).any(|i| {
-        archive
-            .name_for_index(i)
-            .is_some_and(|n| n.starts_with("saves/") || n.contains("/saves/"))
+        archive.name_for_index(i).is_some_and(|n| {
+            let norm = n.replace('\\', "/").to_ascii_lowercase();
+            norm.starts_with("saves/") || norm.contains("/saves/")
+        })
     });
     if !has_saves {
         return Err("Zip does not contain a 'saves/' folder".to_string());
@@ -404,7 +467,7 @@ pub fn import_zip_backup(cfg: &AppConfig, src_zip: &Path, label: &str) -> Result
     } else {
         label.trim().to_string()
     };
-    let id = format!("{stamp}-{}", sanitize_slug(&clean_name));
+    let id = unique_backup_id(&bdir, &format!("{stamp}-{}", sanitize_slug(&clean_name)));
     let zip_path = bdir.join(format!("{id}.zip"));
     fs::copy(src_zip, &zip_path).map_err(|e| format!("Copy zip: {e}"))?;
     let size_bytes = fs::metadata(&zip_path).map_or(0, |m| m.len());
@@ -534,19 +597,7 @@ pub fn install_prebuilt_save(cfg: &AppConfig, save: &PrebuiltSave) -> Result<(St
     let title_dir = cfg.install_dir.join("data").join(&title_id);
     let saves_dir = title_dir.join("saves");
 
-    // 1. Always create an automatic safety backup of current live saves before overwriting!
-    let mut backup_zip: Option<PathBuf> = None;
-    if saves_dir.is_dir() && dir_size(&saves_dir) > 0 {
-        let safety = create_backup(
-            cfg,
-            &format!("Auto backup before {}", save.label),
-            "Automatic safety backup before loading a prebuilt save",
-            false,
-        )?;
-        backup_zip = Some(safety.zip_path);
-    }
-
-    // 2. Download into <install_dir>/prebuilt-saves/ if not already cached
+    // 1. Download into <install_dir>/prebuilt-saves/ if not already cached (before touching live saves)
     let cache_dir = prebuilt_cache_dir(cfg);
     fs::create_dir_all(&cache_dir).map_err(|e| format!("Create prebuilt-saves dir: {e}"))?;
     let zip_path = cache_dir.join(save.filename);
@@ -554,7 +605,7 @@ pub fn install_prebuilt_save(cfg: &AppConfig, save: &PrebuiltSave) -> Result<(St
         let encoded = url_encode_filename(save.filename);
         let url = format!("https://raw.githubusercontent.com/isaac-btw/AmericasLauncher/main/saves/{encoded}");
         let resp = ureq::get(&url)
-            .set("User-Agent", "InfiniteLauncher/0.4")
+            .set("User-Agent", "InfiniteLauncher/0.5")
             .call()
             .map_err(|e| format!("Download '{}': {e}", save.label))?;
         let mut bytes = Vec::new();
@@ -565,6 +616,18 @@ pub fn install_prebuilt_save(cfg: &AppConfig, save: &PrebuiltSave) -> Result<(St
             return Err("Downloaded save archive was unexpectedly empty.".to_string());
         }
         fs::write(&zip_path, &bytes).map_err(|e| format!("Save cached zip: {e}"))?;
+    }
+
+    // 2. Always create an automatic safety backup of current live saves before overwriting!
+    let mut backup_zip: Option<PathBuf> = None;
+    if saves_dir.is_dir() && dir_size(&saves_dir) > 0 {
+        let safety = create_backup(
+            cfg,
+            &format!("Auto backup before {}", save.label),
+            "Automatic safety backup before loading a prebuilt save",
+            false,
+        )?;
+        backup_zip = Some(safety.zip_path);
     }
 
     // 3. Extract safely via staging directory
@@ -592,18 +655,11 @@ pub fn install_prebuilt_save(cfg: &AppConfig, save: &PrebuiltSave) -> Result<(St
         }
     }
 
-    // Support both `saves/...` and root-level `0009000000000001/...` zip layouts
-    let src_saves = if staging.join("saves").is_dir() {
-        staging.join("saves")
-    } else {
-        staging.clone()
-    };
+    // Support both `saves/...` (top-level or nested) and root-level `0009000000000001/...` zip layouts
+    let src_saves = find_nested_saves_dir(&staging).unwrap_or_else(|| staging.clone());
 
     fs::create_dir_all(&title_dir).map_err(|e| e.to_string())?;
-    if saves_dir.exists() {
-        fs::remove_dir_all(&saves_dir).map_err(|e| format!("Clear live saves: {e}"))?;
-    }
-    fs::rename(&src_saves, &saves_dir).map_err(|e| format!("Install prebuilt save: {e}"))?;
+    swap_dir_safely(&src_saves, &saves_dir)?;
     let _ = fs::remove_dir_all(&staging);
 
     let msg = match &backup_zip {
@@ -647,5 +703,87 @@ mod tests {
     fn parses_title_id_xml() {
         let xml = r#"<Game><TitleId>4156091D</TitleId></Game>"#;
         assert_eq!(parse_title_id_from_xml(xml).as_deref(), Some("4156091D"));
+    }
+
+    #[test]
+    fn full_backup_export_import_restore_roundtrip() {
+        let root = std::env::temp_dir().join(format!("infinite-saves-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut cfg = AppConfig::default();
+        cfg.install_dir = root.join("install");
+        cfg.game_dir = root.join("game");
+        fs::create_dir_all(&cfg.game_dir).unwrap();
+        fs::write(cfg.game_dir.join("MicrosoftGame.config"), "<Game><TitleId>4156091D</TitleId></Game>").unwrap();
+
+        // Create a realistic XGameSave container + settings.ini + storage
+        let title_dir = cfg.install_dir.join("data/4156091D");
+        let v1 = title_dir.join("saves/0009000000000001/scid0/cont0/v1");
+        fs::create_dir_all(&v1).unwrap();
+        let mut manifest = Vec::new();
+        for s in ["slot0", "Story AutoSave", "blob0"] {
+            manifest.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            manifest.extend_from_slice(s.as_bytes());
+        }
+        let original_blob = b"BINARY_SAVE_PAYLOAD_v1_0123456789\x00\xff\xfe";
+        fs::write(v1.join("manifest"), &manifest).unwrap();
+        fs::write(v1.join("blob0"), original_blob).unwrap();
+        fs::create_dir_all(title_dir.join("storage")).unwrap();
+        fs::write(title_dir.join("storage/profile.bin"), b"PROFILE_DATA").unwrap();
+        fs::write(title_dir.join("settings.ini"), "fov=90\n").unwrap();
+
+        // 1. Inspect live saves
+        let summary = inspect_live_saves(&cfg).expect("live saves detected");
+        assert_eq!(summary.title_id, "4156091D");
+        assert_eq!(summary.containers.len(), 1);
+        assert_eq!(summary.containers[0].name, "slot0");
+
+        // 2. Create two rapid backups in the same second -> must get unique IDs
+        let b1 = create_backup(&cfg, "Chapter 1", "Clean start", true).unwrap();
+        let b2 = create_backup(&cfg, "Chapter 1", "Second snap", true).unwrap();
+        assert_ne!(b1.id, b2.id);
+        assert!(b1.zip_path.is_file() && b2.zip_path.is_file());
+
+        // 3. Export backup to an external path
+        let exported = root.join("exported-save.zip");
+        export_backup(&b1, &exported).unwrap();
+        assert!(exported.is_file());
+
+        // 4. Mutate live saves to simulate new progress
+        fs::write(v1.join("blob0"), b"NEWER_PROGRESS_DATA").unwrap();
+        fs::write(title_dir.join("settings.ini"), "fov=110\n").unwrap();
+
+        // 5. Import external zip & restore it
+        let imported = import_zip_backup(&cfg, &exported, "Re-imported").unwrap();
+        let msg = restore_backup(&cfg, &imported).unwrap();
+        assert!(msg.contains("auto-saved current state"), "expected safety auto-backup: {msg}");
+
+        // 6. Verify exact byte-for-byte restoration of saves, storage, and settings
+        assert_eq!(fs::read(v1.join("blob0")).unwrap(), original_blob);
+        assert_eq!(fs::read(title_dir.join("storage/profile.bin")).unwrap(), b"PROFILE_DATA");
+        assert_eq!(fs::read_to_string(title_dir.join("settings.ini")).unwrap(), "fov=90\n");
+
+        // 7. Verify the auto pre-restore safety backup preserved NEWER_PROGRESS_DATA
+        let all = list_backups(&cfg);
+        let safety = all.iter().find(|b| b.name == "Auto pre-restore safety").expect("safety backup exists");
+        restore_backup(&cfg, safety).unwrap();
+        assert_eq!(fs::read(v1.join("blob0")).unwrap(), b"NEWER_PROGRESS_DATA");
+
+        // 8. Verify nested saves/ zip (e.g. from Windows / external tools) imports & restores cleanly
+        let nested_zip = root.join("nested.zip");
+        {
+            let f = fs::File::create(&nested_zip).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            z.start_file("4156091D/saves/0009000000000001/scid0/cont0/v1/manifest", opts).unwrap();
+            z.write_all(&manifest).unwrap();
+            z.start_file("4156091D/saves/0009000000000001/scid0/cont0/v1/blob0", opts).unwrap();
+            z.write_all(b"NESTED_ZIP_SAVE").unwrap();
+            z.finish().unwrap();
+        }
+        let imp_nested = import_zip_backup(&cfg, &nested_zip, "Nested").unwrap();
+        restore_backup(&cfg, &imp_nested).unwrap();
+        assert_eq!(fs::read(v1.join("blob0")).unwrap(), b"NESTED_ZIP_SAVE");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
