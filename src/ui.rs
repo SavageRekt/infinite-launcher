@@ -148,25 +148,34 @@ fn button(ui: &mut Ui, text: &str, look: Look, size: f32, min_h: f32, radius: u8
     };
     if enabled && hov > 0.01 {
         let glow_strength = match look {
-            Look::Hero => hov * 1.15 * pal.mix,
-            Look::Primary => hov * 1.05 * pal.mix,
-            Look::Danger => hov * 1.05 * pal.mix,
-            Look::Choice(_) | Look::Soft => hov * 0.90 * pal.mix,
+            Look::Hero => hov * 0.85 * pal.mix,
+            Look::Primary => hov * 0.75 * pal.mix,
+            Look::Danger => hov * 0.75 * pal.mix,
+            Look::Choice(_) | Look::Soft => hov * 0.60 * pal.mix,
         };
         draw_outer_glow(ui.painter(), rect, radius, glow_col, glow_strength);
     }
     let (mut fill, mut text_col) = match look {
         Look::Primary | Look::Hero => {
             let base = pal.primary_fill;
-            let f = lerp_color(base, Color32::WHITE, hov * 0.14);
+            let f = lerp_color(base, Color32::WHITE, hov * 0.08);
             (f, contrast(f))
         }
-        Look::Soft | Look::Choice(false) => (lerp_color(pal.card_hi, accent, hov * 0.24), pal.text),
+        Look::Soft | Look::Choice(false) => {
+            // Keep soft button fills opaque enough on hover so the outer glow never bleeds behind the label.
+            let tinted = lerp_color(pal.card_hi, accent, hov * 0.14);
+            let f = if hov > 0.01 {
+                Color32::from_rgba_unmultiplied(tinted.r(), tinted.g(), tinted.b(), tinted.a().max(235))
+            } else {
+                tinted
+            };
+            (f, contrast(f))
+        }
         Look::Choice(true) => {
-            let f = lerp_color(pal.primary_fill, accent, 0.5 + hov * 0.2);
+            let f = lerp_color(pal.primary_fill, accent, 0.5 + hov * 0.14);
             (f, contrast(f))
         }
-        Look::Danger => (lerp_color(pal.danger, Color32::WHITE, hov * 0.14), Color32::WHITE),
+        Look::Danger => (lerp_color(pal.danger, Color32::WHITE, hov * 0.08), Color32::WHITE),
     };
     if !enabled {
         fill = pal.card_hi.gamma_multiply(0.6);

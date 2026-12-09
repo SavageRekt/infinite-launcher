@@ -669,18 +669,19 @@ pub fn gradient_v(painter: &egui::Painter, rect: Rect, top: Color32, bottom: Col
 }
 
 /// Real multi-pass outer glow (like CSS `box-shadow: 0 0 22px rgba(col, alpha)`).
-/// Draws a rich, silky-smooth Gaussian-feathered outer glow with zero banding lines.
+/// Draws a smooth, tasteful Gaussian-feathered outer glow with zero banding lines
+/// while keeping button text crisp and readable.
 pub fn draw_outer_glow(painter: &egui::Painter, rect: Rect, radius: u8, col: Color32, strength: f32) {
     if strength <= 0.01 {
         return;
     }
-    let outer_a = (strength * 155.0).clamp(0.0, 215.0) as u8;
-    let inner_a = (strength * 210.0).clamp(0.0, 245.0) as u8;
+    let outer_a = (strength * 70.0).clamp(0.0, 100.0) as u8;
+    let inner_a = (strength * 95.0).clamp(0.0, 130.0) as u8;
     if outer_a > 0 {
         let outer = egui::epaint::Shadow {
             offset: [0, 0],
-            blur: 28,
-            spread: 4,
+            blur: 22,
+            spread: 2,
             color: Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), outer_a),
         };
         painter.add(outer.as_shape(rect, CornerRadius::same(radius)));
@@ -688,8 +689,8 @@ pub fn draw_outer_glow(painter: &egui::Painter, rect: Rect, radius: u8, col: Col
     if inner_a > 0 {
         let inner = egui::epaint::Shadow {
             offset: [0, 0],
-            blur: 12,
-            spread: 1,
+            blur: 10,
+            spread: 0,
             color: Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), inner_a),
         };
         painter.add(inner.as_shape(rect, CornerRadius::same(radius)));
