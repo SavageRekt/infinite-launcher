@@ -669,20 +669,26 @@ pub fn gradient_v(painter: &egui::Painter, rect: Rect, top: Color32, bottom: Col
     painter.add(Shape::mesh(mesh));
 }
 
-/// Smooth Gaussian-feathered outer glow (single-pass to keep Windows/OpenGL fill-rate fast).
+/// Lightweight outer glow halo (avoids `egui::epaint::Shadow` blur tessellation lag on Windows).
 pub fn draw_outer_glow(painter: &egui::Painter, rect: Rect, radius: u8, col: Color32, strength: f32) {
     if strength <= 0.01 {
         return;
     }
-    let alpha = (strength * 85.0).clamp(0.0, 115.0) as u8;
-    if alpha > 0 {
-        let shadow = egui::epaint::Shadow {
-            offset: [0, 0],
-            blur: 18,
-            spread: 1,
-            color: Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), alpha),
-        };
-        painter.add(shadow.as_shape(rect, CornerRadius::same(radius)));
+    let outer_a = (strength * 34.0).clamp(0.0, 56.0) as u8;
+    let inner_a = (strength * 68.0).clamp(0.0, 100.0) as u8;
+    if outer_a > 0 {
+        painter.rect_filled(
+            rect.expand(4.0),
+            CornerRadius::same(radius.saturating_add(4)),
+            Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), outer_a),
+        );
+    }
+    if inner_a > 0 {
+        painter.rect_filled(
+            rect.expand(1.5),
+            CornerRadius::same(radius.saturating_add(2)),
+            Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), inner_a),
+        );
     }
 }
 

@@ -27,6 +27,7 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([1180.0, 740.0])
             .with_min_inner_size([920.0, 600.0])
             .with_title("Infinite Launcher"),
+        vsync: false,
         ..Default::default()
     };
 
