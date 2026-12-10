@@ -927,12 +927,23 @@ pub fn launch_game(cfg: AppConfig, running: RunningChild, tx: Sender<LogEntry>) 
     let pipe = |r: Option<Box<dyn Read + Send>>, tx: Sender<LogEntry>, file: Option<Arc<Mutex<std::fs::File>>>| {
         std::thread::spawn(move || {
             if let Some(r) = r {
-                for line in BufReader::new(r).lines().map_while(Result::ok) {
-                    if let Some(f) = &file {
-                        use std::io::Write;
-                        let _ = writeln!(f.lock().unwrap_or_else(|e| e.into_inner()), "{line}");
+                use std::io::{BufRead, Write};
+                let mut reader = BufReader::new(r);
+                let mut buf = Vec::with_capacity(256);
+                loop {
+                    buf.clear();
+                    match reader.read_until(b'\n', &mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let line = String::from_utf8_lossy(&buf)
+                                .trim_end_matches(['\r', '\n'])
+                                .to_string();
+                            if let Some(f) = &file {
+                                let _ = writeln!(f.lock().unwrap_or_else(|e| e.into_inner()), "{line}");
+                            }
+                            push_log(&tx, LogKind::Game, line);
+                        }
                     }
-                    push_log(&tx, LogKind::Game, line);
                 }
             }
         })

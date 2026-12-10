@@ -33,6 +33,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Infinite Launcher",
         options,
-        Box::new(move |_cc| Ok(Box::new(LauncherApp::new(initial_tab)))),
+        Box::new(move |cc| Ok(Box::new(LauncherApp::new(initial_tab, cc.egui_ctx.clone())))),
     )
 }

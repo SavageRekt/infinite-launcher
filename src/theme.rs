@@ -198,7 +198,7 @@ impl MonetFlavor {
 }
 
 /// Extracted dominant wallpaper seed `(primary_hue, primary_sat, secondary_hue)`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MonetSeed {
     pub primary_hue: f32,
     pub primary_sat: f32,
@@ -232,7 +232,7 @@ impl GradientLevel {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThemeSettings {
     pub preset: AccentPreset,
@@ -589,7 +589,7 @@ impl Palette {
         }
     }
 
-    pub fn apply(&self, ctx: &egui::Context, dark: bool) {
+    pub fn apply(&self, ctx: &egui::Context, dark: bool, animations: bool) {
         let mut v = if dark { Visuals::dark() } else { Visuals::light() };
         v.panel_fill = self.window;
         v.window_fill = self.panel;
@@ -625,6 +625,7 @@ impl Palette {
         s.spacing.button_padding = egui::vec2(14.0, 8.0);
         s.spacing.window_margin = Margin::same(14);
         s.spacing.combo_width = 210.0;
+        s.animation_time = if animations { 0.14 } else { 0.0 };
         ctx.set_style(s);
     }
 }
@@ -668,38 +669,31 @@ pub fn gradient_v(painter: &egui::Painter, rect: Rect, top: Color32, bottom: Col
     painter.add(Shape::mesh(mesh));
 }
 
-/// Real multi-pass outer glow (like CSS `box-shadow: 0 0 22px rgba(col, alpha)`).
-/// Draws a smooth, tasteful Gaussian-feathered outer glow with zero banding lines
-/// while keeping button text crisp and readable.
+/// Smooth Gaussian-feathered outer glow (single-pass to keep Windows/OpenGL fill-rate fast).
 pub fn draw_outer_glow(painter: &egui::Painter, rect: Rect, radius: u8, col: Color32, strength: f32) {
     if strength <= 0.01 {
         return;
     }
-    let outer_a = (strength * 70.0).clamp(0.0, 100.0) as u8;
-    let inner_a = (strength * 95.0).clamp(0.0, 130.0) as u8;
-    if outer_a > 0 {
-        let outer = egui::epaint::Shadow {
+    let alpha = (strength * 85.0).clamp(0.0, 115.0) as u8;
+    if alpha > 0 {
+        let shadow = egui::epaint::Shadow {
             offset: [0, 0],
-            blur: 22,
-            spread: 2,
-            color: Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), outer_a),
+            blur: 18,
+            spread: 1,
+            color: Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), alpha),
         };
-        painter.add(outer.as_shape(rect, CornerRadius::same(radius)));
-    }
-    if inner_a > 0 {
-        let inner = egui::epaint::Shadow {
-            offset: [0, 0],
-            blur: 10,
-            spread: 0,
-            color: Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), inner_a),
-        };
-        painter.add(inner.as_shape(rect, CornerRadius::same(radius)));
+        painter.add(shadow.as_shape(rect, CornerRadius::same(radius)));
     }
 }
 
 /// Decodes JPEG/PNG bytes into a GPU-resident `egui::TextureHandle` AND extracts its Material You `MonetSeed`.
+/// Oversized custom wallpapers (>1920x1080) are downscaled before upload to keep GPU texture memory and fill-rate fast.
 pub fn load_wallpaper_and_seed(ctx: &egui::Context, key: &str, bytes: &[u8]) -> Option<(TextureHandle, MonetSeed)> {
-    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let mut dyn_img = image::load_from_memory(bytes).ok()?;
+    if dyn_img.width() > 1920 || dyn_img.height() > 1080 {
+        dyn_img = dyn_img.resize(1920, 1080, image::imageops::FilterType::Triangle);
+    }
+    let img = dyn_img.to_rgba8();
     let (w, h) = (img.width() as usize, img.height() as usize);
     let raw = img.as_raw();
     let seed = extract_monet_seed_rgba(raw, w, h);

@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke,
@@ -17,9 +18,29 @@ use crate::config::{
 use crate::saves::{self, LiveSaveSummary, SaveBackup};
 use crate::system::{HardwareInfo, TelemetryTracker};
 use crate::theme::{
-    AccentPreset, GradientLevel, MonetFlavor, MonetSeed, Palette, WallpaperPreset, draw_outer_glow,
+    AccentPreset, GradientLevel, MonetFlavor, MonetSeed, Palette, ThemeSettings, WallpaperPreset, draw_outer_glow,
     gradient_h, lerp_color, load_wallpaper_and_seed, paint_wallpaper,
 };
+
+struct DiskStateSnapshot {
+    game_found: bool,
+    installed: bool,
+    version: Option<String>,
+    upscalers: [Option<String>; 3],
+    buckets: Option<Vec<(&'static str, PathBuf, u64)>>,
+    wine_ok: bool,
+}
+
+struct SavesSnapshot {
+    live_saves: Option<LiveSaveSummary>,
+    save_backups: Vec<SaveBackup>,
+    standalone_saves: Option<(String, PathBuf)>,
+}
+
+struct StartupSnapshot {
+    hardware: HardwareInfo,
+    telemetry: TelemetryTracker,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -95,6 +116,17 @@ pub struct LauncherApp {
     pub preset_name_input: String,
     pub preset_panel_open: bool,
     pub preset_status: String,
+    egui_ctx: egui::Context,
+    disk_scan_busy: Arc<AtomicBool>,
+    disk_tx: Sender<DiskStateSnapshot>,
+    disk_rx: Receiver<DiskStateSnapshot>,
+    last_cache_scan: Option<Instant>,
+    saves_scan_busy: Arc<AtomicBool>,
+    saves_tx: Sender<SavesSnapshot>,
+    saves_rx: Receiver<SavesSnapshot>,
+    startup_rx: Receiver<StartupSnapshot>,
+    wallpaper_attempted_key: Option<String>,
+    applied_theme: Option<(ThemeSettings, Option<MonetSeed>, Palette)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -117,7 +149,14 @@ fn contrast(c: Color32) -> Color32 {
 
 /// Soft outer neon glow + crisp luminous border that eases in while the pointer is over `rect`.
 fn hover_outline(ui: &Ui, rect: Rect, radius: u8, pal: &Palette, id: impl std::hash::Hash) {
-    let hov = ui.ctx().animate_bool_with_time(egui::Id::new(id), ui.rect_contains_pointer(rect), 0.16);
+    let hovered = ui.rect_contains_pointer(rect);
+    let hov = if ui.style().animation_time > 0.0 {
+        ui.ctx().animate_bool_with_time(egui::Id::new(id), hovered, 0.16)
+    } else if hovered {
+        1.0
+    } else {
+        0.0
+    };
     if hov > 0.01 {
         let c = lerp_color(pal.accent_a, pal.accent_b, 0.45);
         draw_outer_glow(ui.painter(), rect, radius, c, hov * 0.85 * pal.mix);
@@ -136,7 +175,13 @@ fn button(ui: &mut Ui, text: &str, look: Look, size: f32, min_h: f32, radius: u8
     let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(size), Color32::WHITE);
     let desired = Vec2::new((galley.size().x + 36.0).max(min_w), min_h.max(galley.size().y + 16.0));
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
-    let hov = ui.ctx().animate_bool_with_time(resp.id.with("hov"), resp.hovered() && enabled, 0.14);
+    let hov = if ui.style().animation_time > 0.0 {
+        ui.ctx().animate_bool_with_time(resp.id.with("hov"), resp.hovered() && enabled, 0.14)
+    } else if resp.hovered() && enabled {
+        1.0
+    } else {
+        0.0
+    };
     if resp.hovered() && enabled {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -365,11 +410,16 @@ fn draw_icon(p: &egui::Painter, c: egui::Pos2, tab: Tab, col: Color32) {
     }
 }
 
-/// The Infinite mark: two linked rings that breathe slowly when animations are enabled.
+/// The Infinite mark: two linked rings that respond gently on hover (0% idle CPU/GPU).
 fn logo(ui: &mut Ui, pal: &Palette, animated: bool) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(54.0), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(54.0), Sense::hover());
     let c = rect.center();
-    let t = if animated { ui.ctx().input(|i| i.time) as f32 } else { 0.0 };
+    let hov = if animated {
+        ui.ctx().animate_bool_with_time(egui::Id::new("logo_hov"), resp.hovered(), 0.22)
+    } else {
+        0.0
+    };
+    let t = hov * 1.4;
     let p = ui.painter();
     let (a, b) = (pal.accent_a, pal.accent_b);
     let spread = |x: Color32| x.r().max(x.g()).max(x.b()) - x.r().min(x.g()).min(x.b());
@@ -382,7 +432,7 @@ fn logo(ui: &mut Ui, pal: &Palette, animated: bool) {
         ring_col = pal.text;
     } else {
         // Soft neon halo behind the Infinite emblem
-        p.circle_filled(c, r + 5.0, with_alpha(a, 24));
+        p.circle_filled(c, r + 5.0, with_alpha(a, (24.0 + hov * 24.0) as u8));
         let mut mesh = egui::Mesh::default();
         let segs = 36usize;
         mesh.colored_vertex(c, lerp_color(a, b, 0.5));
@@ -398,13 +448,10 @@ fn logo(ui: &mut Ui, pal: &Palette, animated: bool) {
         p.add(egui::Shape::mesh(mesh));
         ring_col = contrast(lerp_color(a, b, 0.5));
     }
-    let sep = 6.5 + 0.6 * (t * 1.1).sin();
+    let sep = 6.5 + 0.8 * hov;
     let s = Stroke::new(2.6_f32, ring_col);
     p.circle_stroke(c - Vec2::new(sep, 0.0), 8.0, s);
     p.circle_stroke(c + Vec2::new(sep, 0.0), 8.0, s);
-    if animated {
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-    }
 }
 
 fn fmt_time(secs: u64) -> String {
@@ -412,10 +459,9 @@ fn fmt_time(secs: u64) -> String {
 }
 
 impl LauncherApp {
-    pub fn new(initial_tab: Option<Tab>) -> Self {
+    pub fn new(initial_tab: Option<Tab>, egui_ctx: egui::Context) -> Self {
         let config = AppConfig::load();
         let repaired_bin = backend::repair_nested_bin(&config.install_dir);
-        let wine_ok = backend::wine_available(&config.linux.wine_binary);
         let (log_tx, log_rx) = mpsc::channel();
         backend::push_log(&log_tx, LogKind::Info, format!("Ready on {} ({}).", std::env::consts::OS, std::env::consts::ARCH));
         if repaired_bin {
@@ -426,57 +472,67 @@ impl LauncherApp {
         let upscaler_latest: Arc<Mutex<[Option<String>; 3]>> = Arc::new(Mutex::new([None, None, None]));
         let installing = Arc::new(AtomicBool::new(false));
         {
-            let (cfg, slot, tx, busy, up_slot) = (config.clone(), latest.clone(), log_tx.clone(), installing.clone(), upscaler_latest.clone());
+            let (cfg, slot, tx, busy, up_slot, ctx) = (
+                config.clone(),
+                latest.clone(),
+                log_tx.clone(),
+                installing.clone(),
+                upscaler_latest.clone(),
+                egui_ctx.clone(),
+            );
             let launcher_slot = launcher_latest.clone();
             std::thread::spawn(move || {
                 let tok = backend::resolve_token(&cfg.github_token);
                 *launcher_slot.lock().unwrap_or_else(|e| e.into_inner()) =
                     backend::latest_release(crate::config::LAUNCHER_REPO, None).map(|r| r.tag_name);
+                ctx.request_repaint();
                 let rel = backend::latest_release(&cfg.release_repo, tok.as_deref());
                 let newer = match (&rel, cfg.installed_version()) {
                     (Some(r), Some(have)) => backend::is_newer(&r.tag_name, &have),
                     _ => false,
                 };
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = rel;
+                ctx.request_repaint();
                 if newer && cfg.auto_update {
                     backend::push_log(&tx, LogKind::Setup, "Auto update: installing newest release.");
                     backend::install_latest(cfg, tx, busy);
+                    ctx.request_repaint();
                 }
                 for (i, kind) in backend::UpscalerKind::ALL.iter().enumerate() {
                     if let Some(r) = backend::latest_release(kind.repo(), tok.as_deref()) {
                         up_slot.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(r.tag_name);
+                        ctx.request_repaint();
                     }
                 }
+            });
+        }
+        // Run slow startup probes (nvidia-smi, play.log tail) off the UI thread so the window opens instantly.
+        let (startup_tx, startup_rx) = mpsc::channel();
+        {
+            let play_log = config.install_dir.join("logs").join("play.log");
+            let ctx = egui_ctx.clone();
+            std::thread::spawn(move || {
+                let hardware = HardwareInfo::detect();
+                let mut telemetry = TelemetryTracker::default();
+                telemetry.load_from_log(&play_log);
+                let _ = startup_tx.send(StartupSnapshot { hardware, telemetry });
+                ctx.request_repaint();
             });
         }
         let bindings_text = backend::read_bindings(&config);
         let budget_text = if config.stream_budget == "default" { String::new() } else { config.stream_budget.clone() };
         let card_budget_text = if config.card_budget_mb == "default" { String::new() } else { config.card_budget_mb.clone() };
-        let live_saves = saves::inspect_live_saves(&config);
-        let save_backups = saves::list_backups(&config);
-        let standalone_saves = saves::detect_standalone_saves(&config);
-        let hardware = HardwareInfo::detect();
-        let mut telemetry = TelemetryTracker::default();
-        telemetry.load_from_log(&config.install_dir.join("logs").join("play.log"));
-        let cached_game_found = config.game_found();
-        let cached_installed = config.installed();
-        let cached_version = config.installed_version();
-        let cached_upscalers = [
-            backend::upscaler_version(&config, backend::UpscalerKind::Dlss),
-            backend::upscaler_version(&config, backend::UpscalerKind::Fsr),
-            backend::upscaler_version(&config, backend::UpscalerKind::Streamline),
-        ];
-        let cached_buckets = backend::cache_buckets(&config);
-        let cached_cache_mb = cached_buckets.iter().map(|b| b.2).sum::<u64>() / (1024 * 1024);
         let (proton_tx, proton_rx) = mpsc::channel();
         let (prebuilt_tx, prebuilt_rx) = mpsc::channel();
+        let (disk_tx, disk_rx) = mpsc::channel();
+        let (saves_tx, saves_rx) = mpsc::channel();
         let start_tab = initial_tab.unwrap_or(Tab::Play);
-        Self {
+        let mut app = Self {
             config,
             tab: start_tab,
             prev_tab: start_tab,
             tab_switched_at: -1.0,
-            wine_ok,
+            wine_ok: !cfg!(target_os = "linux"),
             running: Arc::new(Mutex::new(None)),
             installing,
             log_tx,
@@ -495,18 +551,18 @@ impl LauncherApp {
             save_notes: String::new(),
             save_include_settings: true,
             save_status: String::new(),
-            live_saves,
-            save_backups,
-            standalone_saves,
-            hardware,
-            telemetry,
+            live_saves: None,
+            save_backups: Vec::new(),
+            standalone_saves: None,
+            hardware: HardwareInfo::placeholder(),
+            telemetry: TelemetryTracker::default(),
             auto_tune_msg: String::new(),
-            cached_game_found,
-            cached_installed,
-            cached_version,
-            cached_upscalers,
-            cached_buckets,
-            cached_cache_mb,
+            cached_game_found: false,
+            cached_installed: false,
+            cached_version: None,
+            cached_upscalers: [None, None, None],
+            cached_buckets: Vec::new(),
+            cached_cache_mb: 0,
             proton_tx,
             proton_rx,
             was_installing: false,
@@ -518,7 +574,21 @@ impl LauncherApp {
             preset_name_input: String::new(),
             preset_panel_open: false,
             preset_status: String::new(),
-        }
+            egui_ctx,
+            disk_scan_busy: Arc::new(AtomicBool::new(false)),
+            disk_tx,
+            disk_rx,
+            last_cache_scan: None,
+            saves_scan_busy: Arc::new(AtomicBool::new(false)),
+            saves_tx,
+            saves_rx,
+            startup_rx,
+            wallpaper_attempted_key: None,
+            applied_theme: None,
+        };
+        app.refresh_disk_state_inner(true);
+        app.refresh_saves();
+        app
     }
 
     fn ensure_wallpaper_texture(&mut self, ctx: &egui::Context) -> (Option<egui::TextureHandle>, Option<MonetSeed>) {
@@ -531,14 +601,19 @@ impl LauncherApp {
             WallpaperPreset::Custom => format!("custom:{}", self.config.theme.custom_wallpaper),
             p => format!("preset:{}", p.label()),
         };
-        let needs_load = self.wallpaper_tex.as_ref().is_none_or(|(k, _, _)| k != &key);
+        let needs_load = self.wallpaper_attempted_key.as_deref() != Some(key.as_str());
         if needs_load {
+            self.wallpaper_attempted_key = Some(key.clone());
             let loaded = match self.config.theme.wallpaper_preset {
                 WallpaperPreset::Custom => {
                     let p = PathBuf::from(&self.config.theme.custom_wallpaper);
-                    std::fs::read(&p)
-                        .ok()
-                        .and_then(|bytes| load_wallpaper_and_seed(ctx, &key, &bytes))
+                    if p.as_os_str().is_empty() {
+                        None
+                    } else {
+                        std::fs::read(&p)
+                            .ok()
+                            .and_then(|bytes| load_wallpaper_and_seed(ctx, &key, &bytes))
+                    }
                 }
                 preset => preset
                     .embedded_bytes()
@@ -553,17 +628,37 @@ impl LauncherApp {
     }
 
     fn refresh_disk_state(&mut self) {
-        self.cached_game_found = self.config.game_found();
-        self.cached_installed = self.config.installed();
-        self.cached_version = self.config.installed_version();
-        self.cached_upscalers = [
-            backend::upscaler_version(&self.config, backend::UpscalerKind::Dlss),
-            backend::upscaler_version(&self.config, backend::UpscalerKind::Fsr),
-            backend::upscaler_version(&self.config, backend::UpscalerKind::Streamline),
-        ];
-        self.cached_buckets = backend::cache_buckets(&self.config);
-        self.cached_cache_mb = self.cached_buckets.iter().map(|b| b.2).sum::<u64>() / (1024 * 1024);
-        self.wine_ok = backend::wine_available(&self.config.linux.wine_binary);
+        self.refresh_disk_state_inner(true);
+    }
+
+    fn refresh_disk_state_inner(&mut self, walk_cache: bool) {
+        if self.disk_scan_busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let cfg = self.config.clone();
+        let tx = self.disk_tx.clone();
+        let busy = self.disk_scan_busy.clone();
+        let ctx = self.egui_ctx.clone();
+        if walk_cache {
+            self.last_cache_scan = Some(Instant::now());
+        }
+        std::thread::spawn(move || {
+            let snap = DiskStateSnapshot {
+                game_found: cfg.game_found(),
+                installed: cfg.installed(),
+                version: cfg.installed_version(),
+                upscalers: [
+                    backend::upscaler_version(&cfg, backend::UpscalerKind::Dlss),
+                    backend::upscaler_version(&cfg, backend::UpscalerKind::Fsr),
+                    backend::upscaler_version(&cfg, backend::UpscalerKind::Streamline),
+                ],
+                buckets: walk_cache.then(|| backend::cache_buckets(&cfg)),
+                wine_ok: backend::wine_available(&cfg.linux.wine_binary),
+            };
+            let _ = tx.send(snap);
+            busy.store(false, Ordering::Release);
+            ctx.request_repaint();
+        });
     }
 
     fn start_proton_download(&mut self) {
@@ -579,9 +674,23 @@ impl LauncherApp {
     }
 
     fn refresh_saves(&mut self) {
-        self.live_saves = saves::inspect_live_saves(&self.config);
-        self.save_backups = saves::list_backups(&self.config);
-        self.standalone_saves = saves::detect_standalone_saves(&self.config);
+        if self.saves_scan_busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let cfg = self.config.clone();
+        let tx = self.saves_tx.clone();
+        let busy = self.saves_scan_busy.clone();
+        let ctx = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let snap = SavesSnapshot {
+                live_saves: saves::inspect_live_saves(&cfg),
+                save_backups: saves::list_backups(&cfg),
+                standalone_saves: saves::detect_standalone_saves(&cfg),
+            };
+            let _ = tx.send(snap);
+            busy.store(false, Ordering::Release);
+            ctx.request_repaint();
+        });
     }
 
     fn is_running(&self) -> bool {
@@ -636,8 +745,21 @@ impl LauncherApp {
     fn nav_item(&mut self, ui: &mut Ui, tab: Tab, pal: &Palette) {
         let selected = self.tab == tab;
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(76.0, 62.0), Sense::click());
-        let sel_t = ui.ctx().animate_bool_with_time(egui::Id::new(("nav_sel", tab as u8)), selected, 0.16);
-        let hov_t = ui.ctx().animate_bool_with_time(egui::Id::new(("nav_hov", tab as u8)), resp.hovered(), 0.12);
+        let animated = ui.style().animation_time > 0.0;
+        let sel_t = if animated {
+            ui.ctx().animate_bool_with_time(egui::Id::new(("nav_sel", tab as u8)), selected, 0.16)
+        } else if selected {
+            1.0
+        } else {
+            0.0
+        };
+        let hov_t = if animated {
+            ui.ctx().animate_bool_with_time(egui::Id::new(("nav_hov", tab as u8)), resp.hovered(), 0.12)
+        } else if resp.hovered() {
+            1.0
+        } else {
+            0.0
+        };
         let w = 44.0 + 16.0 * sel_t.max(hov_t * 0.6);
         let pr = Rect::from_center_size(rect.center_top() + Vec2::new(0.0, 17.0), Vec2::new(w, 32.0));
         let bg_alpha = (sel_t.max(hov_t * 0.55) * 255.0) as u8;
@@ -2319,6 +2441,28 @@ impl eframe::App for LauncherApp {
             }
             self.refresh_saves();
         }
+        while let Ok(snap) = self.startup_rx.try_recv() {
+            self.hardware = snap.hardware;
+            if self.telemetry.samples.is_empty() {
+                self.telemetry = snap.telemetry;
+            }
+        }
+        while let Ok(snap) = self.disk_rx.try_recv() {
+            self.cached_game_found = snap.game_found;
+            self.cached_installed = snap.installed;
+            self.cached_version = snap.version;
+            self.cached_upscalers = snap.upscalers;
+            if let Some(buckets) = snap.buckets {
+                self.cached_cache_mb = buckets.iter().map(|b| b.2).sum::<u64>() / (1024 * 1024);
+                self.cached_buckets = buckets;
+            }
+            self.wine_ok = snap.wine_ok;
+        }
+        while let Ok(snap) = self.saves_rx.try_recv() {
+            self.live_saves = snap.live_saves;
+            self.save_backups = snap.save_backups;
+            self.standalone_saves = snap.standalone_saves;
+        }
         let now_installing = self.installing.load(Ordering::Acquire);
         if self.was_installing && !now_installing {
             self.refresh_disk_state();
@@ -2327,15 +2471,27 @@ impl eframe::App for LauncherApp {
         let (wp_tex, monet_seed) = self.ensure_wallpaper_texture(ctx);
         let has_wp = wp_tex.is_some();
         let was_running = self.is_running();
-        let pal = Palette::from_settings(&self.config.theme, monet_seed);
-        pal.apply(ctx, self.config.theme.dark_mode);
+        let needs_theme_apply = self
+            .applied_theme
+            .as_ref()
+            .is_none_or(|(t, s, _)| t != &self.config.theme || *s != monet_seed);
+        if needs_theme_apply {
+            let pal = Palette::from_settings(&self.config.theme, monet_seed);
+            pal.apply(ctx, self.config.theme.dark_mode, self.config.theme.animations);
+            self.applied_theme = Some((self.config.theme.clone(), monet_seed, pal));
+        }
+        let pal = self.applied_theme.as_ref().unwrap().2;
 
         let animated = self.config.theme.animations;
         let now = ctx.input(|i| i.time);
         if self.tab != self.prev_tab {
             self.prev_tab = self.tab;
             self.tab_switched_at = now;
-            self.refresh_disk_state();
+            let cache_stale = self
+                .last_cache_scan
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
+            let want_cache = matches!(self.tab, Tab::Settings | Tab::Play) && cache_stale;
+            self.refresh_disk_state_inner(want_cache);
             if self.tab == Tab::Saves {
                 self.refresh_saves();
             }

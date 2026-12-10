@@ -42,6 +42,18 @@ impl ReadinessTier {
 }
 
 impl HardwareInfo {
+    /// Instant zero-I/O placeholder used while background hardware detection runs.
+    pub fn placeholder() -> Self {
+        let cpu_threads = std::thread::available_parallelism().map_or(8, |n| n.get());
+        Self {
+            cpu_name: format!("{cpu_threads}-thread CPU"),
+            cpu_threads,
+            ram_gb: 16,
+            gpu_name: "Detecting GPU...".to_string(),
+            vram_mb: 0,
+        }
+    }
+
     pub fn detect() -> Self {
         let cpu_threads = std::thread::available_parallelism().map_or(8, |n| n.get());
         let cpu_name = detect_cpu_name().unwrap_or_else(|| format!("{cpu_threads}-thread CPU"));
@@ -196,9 +208,19 @@ impl TelemetryTracker {
         }
     }
 
-    /// Loads historical FPS samples from the last `play.log` session on startup.
+    /// Loads historical FPS samples from the tail of the last `play.log` session.
+    /// Reads at most the last 256 KiB so multi-megabyte logs never stall startup.
     pub fn load_from_log(&mut self, play_log: &Path) {
-        if let Ok(raw) = std::fs::read_to_string(play_log) {
+        use std::io::{Read, Seek, SeekFrom};
+        let Ok(mut f) = std::fs::File::open(play_log) else { return };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        const MAX_TAIL: u64 = 256 * 1024;
+        if len > MAX_TAIL {
+            let _ = f.seek(SeekFrom::End(-(MAX_TAIL as i64)));
+        }
+        let mut buf = Vec::with_capacity(len.min(MAX_TAIL) as usize);
+        if f.read_to_end(&mut buf).is_ok() {
+            let raw = String::from_utf8_lossy(&buf);
             for line in raw.lines() {
                 self.ingest_line(line);
             }
