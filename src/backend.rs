@@ -678,6 +678,10 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig) {
     if cfg.upscaler_scale != "default" {
         cmd.env("LARP_UPSCALER_SCALE", &cfg.upscaler_scale);
     }
+    if cfg.dlss_preset != "default" {
+        cmd.env("LARP_DLSS_PRESET", &cfg.dlss_preset);
+    }
+    cmd.env("LARP_DLSS_REACTIVE", if cfg.dlss_reactive { "1" } else { "0" });
     if cfg.frame_generation != "off" {
         cmd.env("LARP_FRAME_GENERATION", &cfg.frame_generation);
     }

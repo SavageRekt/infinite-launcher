@@ -37,6 +37,13 @@ pub const TEXTURE_DETAILS: [(&str, &str); 4] = [
     ("1", "High (-1 mip)"),
     ("2", "Medium (-2 mips)"),
 ];
+pub const DLSS_PRESETS: [(&str, &str); 5] = [
+    ("default", "Auto (K/M)"),
+    ("K", "Preset K (Transformer)"),
+    ("M", "Preset M (Perf Transformer)"),
+    ("J", "Preset J"),
+    ("E", "Preset E (CNN)"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Profile {
@@ -130,6 +137,8 @@ pub struct AppConfig {
     pub resolution: String,
     pub upscaler: String,
     pub upscaler_scale: String,
+    pub dlss_preset: String,
+    pub dlss_reactive: bool,
     pub frame_generation: String,
     pub reflex: String,
     pub texture_detail: String,
@@ -157,6 +166,8 @@ pub struct CustomPreset {
     pub resolution: String,
     pub upscaler: String,
     pub upscaler_scale: String,
+    pub dlss_preset: String,
+    pub dlss_reactive: bool,
     pub frame_generation: String,
     pub reflex: String,
     pub texture_detail: String,
@@ -175,6 +186,8 @@ impl Default for CustomPreset {
             resolution: "default".to_string(),
             upscaler: "auto".to_string(),
             upscaler_scale: "default".to_string(),
+            dlss_preset: "default".to_string(),
+            dlss_reactive: false,
             frame_generation: "off".to_string(),
             reflex: "default".to_string(),
             texture_detail: "default".to_string(),
@@ -198,6 +211,8 @@ impl Default for AppConfig {
             resolution: "default".to_string(),
             upscaler: "auto".to_string(),
             upscaler_scale: "default".to_string(),
+            dlss_preset: "default".to_string(),
+            dlss_reactive: false,
             frame_generation: "off".to_string(),
             reflex: "default".to_string(),
             texture_detail: "default".to_string(),
@@ -325,6 +340,8 @@ impl AppConfig {
             resolution: self.resolution.clone(),
             upscaler: self.upscaler.clone(),
             upscaler_scale: self.upscaler_scale.clone(),
+            dlss_preset: self.dlss_preset.clone(),
+            dlss_reactive: self.dlss_reactive,
             frame_generation: self.frame_generation.clone(),
             reflex: self.reflex.clone(),
             texture_detail: self.texture_detail.clone(),
@@ -354,6 +371,8 @@ impl AppConfig {
         self.resolution = preset.resolution.clone();
         self.upscaler = preset.upscaler.clone();
         self.upscaler_scale = preset.upscaler_scale.clone();
+        self.dlss_preset = preset.dlss_preset.clone();
+        self.dlss_reactive = preset.dlss_reactive;
         self.frame_generation = preset.frame_generation.clone();
         self.reflex = preset.reflex.clone();
         self.texture_detail = preset.texture_detail.clone();

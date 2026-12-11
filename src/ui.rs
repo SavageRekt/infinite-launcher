@@ -1674,6 +1674,35 @@ impl LauncherApp {
                     }
                 });
                 ui.end_row();
+
+                ui.label(RichText::new("DLSS Preset").color(pal.muted))
+                    .on_hover_text("DLSS Transformer preset (Auto routes K for DLAA/Quality/Balanced and M for Performance).");
+                let preset_label = crate::config::DLSS_PRESETS
+                    .iter()
+                    .find(|(k, _)| *k == self.config.dlss_preset)
+                    .map(|(_, l)| *l)
+                    .unwrap_or(&self.config.dlss_preset);
+                egui::ComboBox::from_id_salt("gfx_dlss_preset")
+                    .selected_text(preset_label)
+                    .width(180.0)
+                    .show_ui(ui, |ui| {
+                        for (k, label) in crate::config::DLSS_PRESETS {
+                            if ui.selectable_label(self.config.dlss_preset == k, label).clicked() {
+                                self.config.dlss_preset = k.to_string();
+                                changed = true;
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("Sets LARP_DLSS_PRESET (Auto = NVIDIA recommended K/M routing).");
+
+                ui.label(RichText::new("DLSS Reactive").color(pal.muted))
+                    .on_hover_text("Optional FSR reactive mask forwarding to DLSS (off by default to prevent Transformer K/M halos).");
+                ui.horizontal(|ui| {
+                    changed |= toggle_switch(ui, &mut self.config.dlss_reactive, animated, pal);
+                    ui.label(RichText::new(if self.config.dlss_reactive { "On" } else { "Off (Recommended)" }).size(12.5).color(pal.muted));
+                });
+                ui.end_row();
             });
 
             ui.add_space(14.0);
