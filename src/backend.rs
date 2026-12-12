@@ -46,6 +46,18 @@ pub struct ReleaseAsset {
     #[serde(default)]
     pub url: String,
     pub browser_download_url: String,
+    #[serde(default)]
+    pub digest: Option<String>,
+}
+
+impl ReleaseAsset {
+    /// Extracts a lowercase hex SHA-256 digest when GitHub includes `"sha256:<hex>"`.
+    pub fn sha256(&self) -> Option<&str> {
+        self.digest
+            .as_deref()
+            .and_then(|d| d.strip_prefix("sha256:"))
+            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -391,8 +403,9 @@ pub fn resolve_token(cfg_token: &str) -> Option<String> {
 
 pub fn fetch_releases(repo: &str, token: Option<&str>) -> Result<Vec<ReleaseInfo>, String> {
     let url = format!("https://api.github.com/repos/{repo}/releases?per_page=15");
-    let mut req = ureq::get(&url)
-        .set("User-Agent", "InfiniteLauncher/0.2")
+    let mut req = http_agent()
+        .get(&url)
+        .set("User-Agent", "InfiniteLauncher/0.6")
         .set("Accept", "application/vnd.github+json");
     if let Some(tok) = token {
         req = req.set("Authorization", &format!("Bearer {tok}"));
@@ -1009,15 +1022,205 @@ fn dir_size_bytes(path: &Path) -> u64 {
     let mut total = 0;
     if let Ok(rd) = std::fs::read_dir(path) {
         for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                total += dir_size_bytes(&p);
-            } else if let Ok(m) = e.metadata() {
-                total += m.len();
+            let Ok(meta) = e.metadata() else { continue };
+            if meta.is_dir() {
+                total += dir_size_bytes(&e.path());
+            } else {
+                total += meta.len();
             }
         }
     }
     total
+}
+
+/// Removes any leftover `.old` executable left behind by a previous Windows self-update.
+pub fn cleanup_old_launcher_binary() {
+    if let Ok(exe) = std::env::current_exe() {
+        let mut old = exe.as_os_str().to_os_string();
+        old.push(".old");
+        let old_path = PathBuf::from(old);
+        if old_path.exists() {
+            let _ = std::fs::remove_file(&old_path);
+        }
+    }
+}
+
+/// Downloads and installs a newer launcher release in-place on Windows or Linux.
+/// Returns the path of the updated executable ready to relaunch.
+pub fn update_launcher(
+    release: &ReleaseInfo,
+    token: Option<&str>,
+    tx: &Sender<LogEntry>,
+) -> Result<PathBuf, String> {
+    let current_exe = std::env::current_exe()
+        .map_err(|e| format!("Cannot locate current launcher binary: {e}"))?;
+    let exe_dir = current_exe
+        .parent()
+        .ok_or_else(|| "Launcher binary has no parent directory".to_string())?;
+
+    if cfg!(target_os = "windows") {
+        let asset = release
+            .assets
+            .iter()
+            .find(|a| {
+                let n = a.name.to_ascii_lowercase();
+                n.ends_with(".exe") && n.contains("win")
+            })
+            .or_else(|| {
+                release
+                    .assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
+            })
+            .ok_or_else(|| format!("Release {} has no Windows .exe asset", release.tag_name))?;
+
+        let mut new_os = current_exe.as_os_str().to_os_string();
+        new_os.push(".new");
+        let new_path = PathBuf::from(new_os);
+
+        let mut old_os = current_exe.as_os_str().to_os_string();
+        old_os.push(".old");
+        let old_path = PathBuf::from(old_os);
+
+        push_log(
+            tx,
+            LogKind::Setup,
+            format!("Downloading launcher {} ({})...", release.tag_name, asset.name),
+        );
+        let (url, octet) = if token.is_some() && !asset.url.is_empty() {
+            (asset.url.as_str(), true)
+        } else {
+            (asset.browser_download_url.as_str(), false)
+        };
+        stream_download(url, &new_path, token, octet, asset.sha256(), true, tx)?;
+
+        // Windows forbids overwriting a running .exe, but allows renaming it out of the way.
+        if old_path.exists() {
+            let _ = std::fs::remove_file(&old_path);
+        }
+        std::fs::rename(&current_exe, &old_path).map_err(|e| {
+            let _ = std::fs::remove_file(&new_path);
+            format!(
+                "Cannot replace launcher in {} (folder may require admin rights): {e}",
+                exe_dir.display()
+            )
+        })?;
+        if let Err(e) = std::fs::rename(&new_path, &current_exe) {
+            let _ = std::fs::rename(&old_path, &current_exe);
+            let _ = std::fs::remove_file(&new_path);
+            return Err(format!("Failed to finalize launcher update: {e}"));
+        }
+        push_log(
+            tx,
+            LogKind::Setup,
+            format!("Launcher {} installed. Ready to restart.", release.tag_name),
+        );
+        Ok(current_exe)
+    } else {
+        let asset = release
+            .assets
+            .iter()
+            .find(|a| {
+                let n = a.name.to_ascii_lowercase();
+                n.contains("linux") && (n.ends_with(".tar.gz") || n.ends_with(".tgz"))
+            })
+            .or_else(|| {
+                release
+                    .assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with(".tar.gz"))
+            })
+            .ok_or_else(|| format!("Release {} has no Linux .tar.gz asset", release.tag_name))?;
+
+        let archive_path = exe_dir.join(".infinite-launcher-update.tar.gz");
+        let stage_dir = exe_dir.join(".infinite-launcher-update-stage");
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        std::fs::create_dir_all(&stage_dir).map_err(|e| {
+            format!(
+                "Cannot write to {} (folder may be read-only): {e}",
+                exe_dir.display()
+            )
+        })?;
+
+        push_log(
+            tx,
+            LogKind::Setup,
+            format!("Downloading launcher {} ({})...", release.tag_name, asset.name),
+        );
+        let (url, octet) = if token.is_some() && !asset.url.is_empty() {
+            (asset.url.as_str(), true)
+        } else {
+            (asset.browser_download_url.as_str(), false)
+        };
+        if let Err(e) = stream_download(url, &archive_path, token, octet, asset.sha256(), false, tx) {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            let _ = std::fs::remove_file(&archive_path);
+            return Err(e);
+        }
+
+        let status = Command::new("tar")
+            .arg("-xzf")
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&stage_dir)
+            .status()
+            .map_err(|e| format!("Failed to run tar: {e}"))?;
+        let _ = std::fs::remove_file(&archive_path);
+        if !status.success() {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err("Extracting launcher update archive failed".to_string());
+        }
+
+        let new_bin = find_extracted_launcher(&stage_dir).ok_or_else(|| {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            "Extracted archive did not contain infinite-launcher binary".to_string()
+        })?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&new_bin, std::fs::Permissions::from_mode(0o755));
+        }
+
+        std::fs::rename(&new_bin, &current_exe).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            format!("Failed to replace launcher binary: {e}")
+        })?;
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        push_log(
+            tx,
+            LogKind::Setup,
+            format!("Launcher {} installed. Ready to restart.", release.tag_name),
+        );
+        Ok(current_exe)
+    }
+}
+
+fn find_extracted_launcher(dir: &Path) -> Option<PathBuf> {
+    let direct = dir.join("infinite-launcher");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let rd = std::fs::read_dir(dir).ok()?;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if let Some(found) = find_extracted_launcher(&p) {
+                return Some(found);
+            }
+        } else if p.file_name().and_then(|n| n.to_str()) == Some("infinite-launcher") {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Spawns the updated launcher binary and exits the current process.
+pub fn restart_launcher(exe: &Path) -> Result<(), String> {
+    Command::new(exe)
+        .spawn()
+        .map_err(|e| format!("Failed to relaunch {}: {e}", exe.display()))?;
+    std::process::exit(0);
 }
 
 pub fn clear_cache_bucket(path: &Path) -> Result<(), String> {

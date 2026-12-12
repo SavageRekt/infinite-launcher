@@ -99,8 +99,15 @@ cargo xwin build --release --target x86_64-pc-windows-msvc
 
 ## Credits
 
-- **AmericasLauncher** — inspiration for the launcher workflow and save-management feature set.
-- **[Infinite](https://github.com/SavageRekt/infinite)** (built on **[LarpCity](https://github.com/larpcity/larp)** v1.3.0, **GimzzyLarp**, **CNF**, **VIctory**, **XCL**, and **Darner**) — the unified NVIDIA/AMD/Linux D3D12 compatibility runner powered by this launcher, including the Wine `win11` AMD FSR Frame Generation prefix fix from LarpCity v1.3.0.
+- **AmericasLauncher**
+- **[Infinite](https://github.com/SavageRekt/infinite)**
+- **[VODKA](https://github.com/skuza-oss/vodka)**
+- **[LarpCity](https://github.com/larpcity/larp)**
+- **GimzzyLarp**
+- **[CNF](https://github.com/Oryx89/cnf)**
+- **[VIctory](https://github.com/Marvisak/VIctory)**
+- **[XCL](https://github.com/ivall/xcl)**
+- **[Darner](https://git.gtahub.st/TrustNo1/Darner)**
 
 ## License
 

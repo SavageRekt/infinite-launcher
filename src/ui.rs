@@ -84,7 +84,13 @@ pub struct LauncherApp {
     pub log_search: String,
     pub stats: Stats,
     pub latest: Arc<Mutex<Option<ReleaseInfo>>>,
-    pub launcher_latest: Arc<Mutex<Option<String>>>,
+    pub launcher_latest: Arc<Mutex<Option<ReleaseInfo>>>,
+    pub launcher_updating: Arc<AtomicBool>,
+    pub launcher_checking: Arc<AtomicBool>,
+    pub launcher_update_tx: Sender<Result<(String, PathBuf), String>>,
+    pub launcher_update_rx: Receiver<Result<(String, PathBuf), String>>,
+    pub launcher_update_status: String,
+    pub launcher_restart_exe: Option<PathBuf>,
     pub upscaler_latest: Arc<Mutex<[Option<String>; 3]>>,
     pub bindings_text: String,
     pub budget_text: String,
@@ -120,6 +126,9 @@ pub struct LauncherApp {
     disk_scan_busy: Arc<AtomicBool>,
     disk_tx: Sender<DiskStateSnapshot>,
     disk_rx: Receiver<DiskStateSnapshot>,
+    cache_scan_busy: Arc<AtomicBool>,
+    cache_tx: Sender<Vec<(&'static str, PathBuf, u64)>>,
+    cache_rx: Receiver<Vec<(&'static str, PathBuf, u64)>>,
     last_cache_scan: Option<Instant>,
     saves_scan_busy: Arc<AtomicBool>,
     saves_tx: Sender<SavesSnapshot>,
@@ -467,8 +476,12 @@ impl LauncherApp {
         if repaired_bin {
             backend::push_log(&log_tx, LogKind::Setup, "Repaired nested bin/bin/ runtime layout automatically.");
         }
+        backend::cleanup_old_launcher_binary();
         let latest: Arc<Mutex<Option<ReleaseInfo>>> = Arc::new(Mutex::new(None));
-        let launcher_latest = Arc::new(Mutex::new(None));
+        let launcher_latest: Arc<Mutex<Option<ReleaseInfo>>> = Arc::new(Mutex::new(None));
+        let launcher_updating = Arc::new(AtomicBool::new(false));
+        let launcher_checking = Arc::new(AtomicBool::new(false));
+        let (launcher_update_tx, launcher_update_rx) = mpsc::channel();
         let upscaler_latest: Arc<Mutex<[Option<String>; 3]>> = Arc::new(Mutex::new([None, None, None]));
         let installing = Arc::new(AtomicBool::new(false));
         {
@@ -481,11 +494,28 @@ impl LauncherApp {
                 egui_ctx.clone(),
             );
             let launcher_slot = launcher_latest.clone();
+            let l_updating = launcher_updating.clone();
+            let l_tx = launcher_update_tx.clone();
             std::thread::spawn(move || {
                 let tok = backend::resolve_token(&cfg.github_token);
-                *launcher_slot.lock().unwrap_or_else(|e| e.into_inner()) =
-                    backend::latest_release(crate::config::LAUNCHER_REPO, None).map(|r| r.tag_name);
+                let l_rel = backend::latest_release(crate::config::LAUNCHER_REPO, tok.as_deref());
+                let l_newer = l_rel
+                    .as_ref()
+                    .is_some_and(|r| backend::is_newer(&r.tag_name, env!("CARGO_PKG_VERSION")));
+                *launcher_slot.lock().unwrap_or_else(|e| e.into_inner()) = l_rel.clone();
                 ctx.request_repaint();
+                if l_newer && cfg.auto_update_launcher {
+                    if let Some(rel) = l_rel {
+                        if !l_updating.swap(true, Ordering::AcqRel) {
+                            let tag = rel.tag_name.clone();
+                            let res = backend::update_launcher(&rel, tok.as_deref(), &tx)
+                                .map(|exe| (tag, exe));
+                            let _ = l_tx.send(res);
+                            l_updating.store(false, Ordering::Release);
+                            ctx.request_repaint();
+                        }
+                    }
+                }
                 let rel = backend::latest_release(&cfg.release_repo, tok.as_deref());
                 let newer = match (&rel, cfg.installed_version()) {
                     (Some(r), Some(have)) => backend::is_newer(&r.tag_name, &have),
@@ -525,7 +555,18 @@ impl LauncherApp {
         let (proton_tx, proton_rx) = mpsc::channel();
         let (prebuilt_tx, prebuilt_rx) = mpsc::channel();
         let (disk_tx, disk_rx) = mpsc::channel();
+        let (cache_tx, cache_rx) = mpsc::channel();
         let (saves_tx, saves_rx) = mpsc::channel();
+        // Fast build/install/upscaler probes take <1 ms; run immediately so Play shows READY on frame 1
+        // instead of waiting behind a multi-second Windows recursive shader/pipeline cache walk.
+        let cached_game_found = config.game_found();
+        let cached_installed = config.installed();
+        let cached_version = config.installed_version();
+        let cached_upscalers = [
+            backend::upscaler_version(&config, backend::UpscalerKind::Dlss),
+            backend::upscaler_version(&config, backend::UpscalerKind::Fsr),
+            backend::upscaler_version(&config, backend::UpscalerKind::Streamline),
+        ];
         let start_tab = initial_tab.unwrap_or(Tab::Play);
         let mut app = Self {
             config,
@@ -543,6 +584,12 @@ impl LauncherApp {
             stats: backend::load_stats(),
             latest,
             launcher_latest,
+            launcher_updating,
+            launcher_checking,
+            launcher_update_tx,
+            launcher_update_rx,
+            launcher_update_status: String::new(),
+            launcher_restart_exe: None,
             upscaler_latest,
             bindings_text,
             budget_text,
@@ -557,10 +604,10 @@ impl LauncherApp {
             hardware: HardwareInfo::placeholder(),
             telemetry: TelemetryTracker::default(),
             auto_tune_msg: String::new(),
-            cached_game_found: false,
-            cached_installed: false,
-            cached_version: None,
-            cached_upscalers: [None, None, None],
+            cached_game_found,
+            cached_installed,
+            cached_version,
+            cached_upscalers,
             cached_buckets: Vec::new(),
             cached_cache_mb: 0,
             proton_tx,
@@ -578,6 +625,9 @@ impl LauncherApp {
             disk_scan_busy: Arc::new(AtomicBool::new(false)),
             disk_tx,
             disk_rx,
+            cache_scan_busy: Arc::new(AtomicBool::new(false)),
+            cache_tx,
+            cache_rx,
             last_cache_scan: None,
             saves_scan_busy: Arc::new(AtomicBool::new(false)),
             saves_tx,
@@ -586,7 +636,10 @@ impl LauncherApp {
             wallpaper_attempted_key: None,
             applied_theme: None,
         };
-        app.refresh_disk_state_inner(true);
+        app.refresh_disk_state();
+        if start_tab == Tab::Settings {
+            app.refresh_cache_buckets();
+        }
         app.refresh_saves();
         app
     }
@@ -627,11 +680,9 @@ impl LauncherApp {
         }
     }
 
+    /// Fast, non-blocking build/install/game/upscaler/wine status refresh.
+    /// Never walks the multi-thousand-file shader/pipeline cache directory.
     fn refresh_disk_state(&mut self) {
-        self.refresh_disk_state_inner(true);
-    }
-
-    fn refresh_disk_state_inner(&mut self, walk_cache: bool) {
         if self.disk_scan_busy.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -639,9 +690,6 @@ impl LauncherApp {
         let tx = self.disk_tx.clone();
         let busy = self.disk_scan_busy.clone();
         let ctx = self.egui_ctx.clone();
-        if walk_cache {
-            self.last_cache_scan = Some(Instant::now());
-        }
         std::thread::spawn(move || {
             let snap = DiskStateSnapshot {
                 game_found: cfg.game_found(),
@@ -652,10 +700,28 @@ impl LauncherApp {
                     backend::upscaler_version(&cfg, backend::UpscalerKind::Fsr),
                     backend::upscaler_version(&cfg, backend::UpscalerKind::Streamline),
                 ],
-                buckets: walk_cache.then(|| backend::cache_buckets(&cfg)),
+                buckets: None,
                 wine_ok: backend::wine_available(&cfg.linux.wine_binary),
             };
             let _ = tx.send(snap);
+            busy.store(false, Ordering::Release);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Walks `<install_dir>/cache/` on its own background thread (only needed on the Settings tab).
+    fn refresh_cache_buckets(&mut self) {
+        if self.cache_scan_busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.last_cache_scan = Some(Instant::now());
+        let cfg = self.config.clone();
+        let tx = self.cache_tx.clone();
+        let busy = self.cache_scan_busy.clone();
+        let ctx = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let buckets = backend::cache_buckets(&cfg);
+            let _ = tx.send(buckets);
             busy.store(false, Ordering::Release);
             ctx.request_repaint();
         });
@@ -703,9 +769,45 @@ impl LauncherApp {
         backend::is_newer(&latest, have).then_some(latest)
     }
 
-    fn launcher_update(&self) -> Option<String> {
-        let tag = self.launcher_latest.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
-        backend::is_newer(&tag, env!("CARGO_PKG_VERSION")).then_some(tag)
+    fn launcher_update(&self) -> Option<ReleaseInfo> {
+        let rel = self.launcher_latest.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+        backend::is_newer(&rel.tag_name, env!("CARGO_PKG_VERSION")).then_some(rel)
+    }
+
+    fn check_launcher_update(&mut self) {
+        if self.launcher_checking.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.launcher_update_status = "Checking for launcher updates...".to_string();
+        let tok = backend::resolve_token(&self.config.github_token);
+        let slot = self.launcher_latest.clone();
+        let busy = self.launcher_checking.clone();
+        let ctx = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let rel = backend::latest_release(crate::config::LAUNCHER_REPO, tok.as_deref());
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = rel;
+            busy.store(false, Ordering::Release);
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_launcher_update(&mut self, rel: ReleaseInfo) {
+        if self.launcher_updating.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.launcher_update_status = format!("Downloading launcher {}...", rel.tag_name);
+        let tok = backend::resolve_token(&self.config.github_token);
+        let log_tx = self.log_tx.clone();
+        let done_tx = self.launcher_update_tx.clone();
+        let busy = self.launcher_updating.clone();
+        let ctx = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let tag = rel.tag_name.clone();
+            let res = backend::update_launcher(&rel, tok.as_deref(), &log_tx).map(|exe| (tag, exe));
+            let _ = done_tx.send(res);
+            busy.store(false, Ordering::Release);
+            ctx.request_repaint();
+        });
     }
 
     fn start_game(&mut self) {
@@ -799,14 +901,31 @@ impl LauncherApp {
         let ready = self.cached_installed && self.cached_game_found;
         let (a, b) = (pal.accent_a, pal.accent_b);
 
-        if let Some(tag) = self.launcher_update() {
+        if let Some(exe) = self.launcher_restart_exe.clone() {
             card().fill(pal.card).inner_margin(Margin::symmetric(18, 10)).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("Launcher {tag} is available")).size(14.0).color(pal.warning));
+                    ui.label(RichText::new("Launcher update installed — restart to apply").size(14.0).color(pal.success));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if pill(ui, "Get it", false, pal).clicked() {
-                            let _ = open::that(format!("https://github.com/{}/releases/latest", crate::config::LAUNCHER_REPO));
+                        if pill(ui, "Restart now", true, pal).clicked() {
+                            if let Err(e) = backend::restart_launcher(&exe) {
+                                self.launcher_update_status = e;
+                            }
+                        }
+                    });
+                });
+            });
+            ui.add_space(8.0);
+        } else if let Some(rel) = self.launcher_update() {
+            let updating = self.launcher_updating.load(Ordering::Acquire);
+            card().fill(pal.card).inner_margin(Margin::symmetric(18, 10)).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("Launcher {} is available", rel.tag_name)).size(14.0).color(pal.warning));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let label = if updating { "Updating..." } else { "Update now" };
+                        if ui.add_enabled(!updating, |ui: &mut Ui| pill(ui, label, true, pal)).clicked() {
+                            self.start_launcher_update(rel.clone());
                         }
                     });
                 });
@@ -2147,6 +2266,74 @@ impl LauncherApp {
             let animated = self.config.theme.animations;
             card().fill(pal.card).stroke(Stroke::new(1.0_f32, with_alpha(pal.outline, 130))).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
+                ui.label(RichText::new("Launcher Updates").size(16.0).color(pal.text));
+                ui.add_space(4.0);
+                let current_ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+                let latest_rel = self.launcher_latest.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let update_rel = self.launcher_update();
+                let checking = self.launcher_checking.load(Ordering::Acquire);
+                let updating = self.launcher_updating.load(Ordering::Acquire);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("Current: {current_ver}")).size(13.5).color(pal.text));
+                    ui.label(RichText::new("  \u{b7}  ").color(pal.muted));
+                    match (&update_rel, &latest_rel) {
+                        (Some(rel), _) => {
+                            ui.label(RichText::new(format!("Update available: {}", rel.tag_name)).size(13.5).color(pal.warning));
+                        }
+                        (None, Some(rel)) => {
+                            ui.label(RichText::new(format!("Up to date ({})", rel.tag_name)).size(13.5).color(pal.success));
+                        }
+                        (None, None) => {
+                            ui.label(RichText::new(if checking { "Checking..." } else { "Latest: unknown" }).size(13.5).color(pal.muted));
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                changed |= ui
+                    .checkbox(&mut self.config.auto_update_launcher, "Auto update launcher when opened")
+                    .on_hover_text("Automatically download and stage new launcher versions on startup.")
+                    .changed();
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(exe) = self.launcher_restart_exe.clone() {
+                        if pill(ui, "Restart now to apply", true, pal).clicked() {
+                            if let Err(e) = backend::restart_launcher(&exe) {
+                                self.launcher_update_status = e;
+                            }
+                        }
+                    } else if let Some(rel) = update_rel.clone() {
+                        let label = if updating {
+                            format!("Updating to {}...", rel.tag_name)
+                        } else {
+                            format!("Download & Update to {}", rel.tag_name)
+                        };
+                        if ui.add_enabled(!updating, |ui: &mut Ui| pill(ui, &label, true, pal)).clicked() {
+                            self.start_launcher_update(rel);
+                        }
+                    }
+                    let check_label = if checking { "Checking..." } else { "Check for updates" };
+                    if ui.add_enabled(!checking && !updating, |ui: &mut Ui| pill(ui, check_label, false, pal)).clicked() {
+                        self.check_launcher_update();
+                    }
+                    if pill(ui, "Releases page", false, pal).clicked() {
+                        let _ = open::that(format!("https://github.com/{}/releases", crate::config::LAUNCHER_REPO));
+                    }
+                });
+                if !self.launcher_update_status.is_empty() {
+                    ui.add_space(4.0);
+                    let col = if self.launcher_update_status.starts_with("Update failed") || self.launcher_update_status.starts_with("Failed") || self.launcher_update_status.starts_with("Cannot") {
+                        pal.danger
+                    } else if self.launcher_restart_exe.is_some() {
+                        pal.success
+                    } else {
+                        pal.muted
+                    };
+                    ui.label(RichText::new(&self.launcher_update_status).size(12.5).color(col));
+                }
+            });
+            ui.add_space(12.0);
+            card().fill(pal.card).stroke(Stroke::new(1.0_f32, with_alpha(pal.outline, 130))).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.label(RichText::new("Appearance").size(17.0).color(pal.text));
                 ui.label(RichText::new("Wallpaper framing, Dynamic Material You (Monet) color extraction, and surface controls.").size(12.5).color(pal.muted));
                 ui.add_space(12.0);
@@ -2327,12 +2514,16 @@ impl LauncherApp {
                         if ui.add(egui::TextEdit::singleline(&mut s).desired_width(420.0)).changed() {
                             self.config.install_dir = PathBuf::from(s);
                             changed = true;
+                            self.refresh_disk_state();
+                            self.refresh_cache_buckets();
                         }
                         if pill(ui, "Browse", false, pal).clicked()
                             && let Some(d) = rfd::FileDialog::new().pick_folder()
                         {
                             self.config.install_dir = d;
                             changed = true;
+                            self.refresh_disk_state();
+                            self.refresh_cache_buckets();
                         }
                     });
                     ui.end_row();
@@ -2353,7 +2544,7 @@ impl LauncherApp {
                         .clicked()
                     {
                         backend::clear_shader_cache(&self.config, &self.log_tx);
-                        self.refresh_disk_state();
+                        self.refresh_cache_buckets();
                     }
                     if pill(ui, "Apply NVIDIA profile", false, pal)
                         .on_hover_text("Applies recommended NVIDIA driver settings for Infinite.")
@@ -2385,7 +2576,7 @@ impl LauncherApp {
                             match backend::clear_cache_bucket(&path) {
                                 Ok(()) => {
                                     backend::push_log(&self.log_tx, LogKind::Info, format!("Cleared {label}."));
-                                    self.refresh_disk_state();
+                                    self.refresh_cache_buckets();
                                 }
                                 Err(e) => backend::push_log(&self.log_tx, LogKind::Error, e),
                             }
@@ -2476,6 +2667,17 @@ impl eframe::App for LauncherApp {
                 self.telemetry = snap.telemetry;
             }
         }
+        while let Ok(res) = self.launcher_update_rx.try_recv() {
+            match res {
+                Ok((tag, exe)) => {
+                    self.launcher_update_status = format!("Launcher {tag} installed — click Restart now to apply.");
+                    self.launcher_restart_exe = Some(exe);
+                }
+                Err(e) => {
+                    self.launcher_update_status = format!("Update failed: {e}");
+                }
+            }
+        }
         while let Ok(snap) = self.disk_rx.try_recv() {
             self.cached_game_found = snap.game_found;
             self.cached_installed = snap.installed;
@@ -2486,6 +2688,10 @@ impl eframe::App for LauncherApp {
                 self.cached_buckets = buckets;
             }
             self.wine_ok = snap.wine_ok;
+        }
+        while let Ok(buckets) = self.cache_rx.try_recv() {
+            self.cached_cache_mb = buckets.iter().map(|b| b.2).sum::<u64>() / (1024 * 1024);
+            self.cached_buckets = buckets;
         }
         while let Ok(snap) = self.saves_rx.try_recv() {
             self.live_saves = snap.live_saves;
@@ -2516,11 +2722,15 @@ impl eframe::App for LauncherApp {
         if self.tab != self.prev_tab {
             self.prev_tab = self.tab;
             self.tab_switched_at = now;
-            let cache_stale = self
-                .last_cache_scan
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
-            let want_cache = matches!(self.tab, Tab::Settings | Tab::Play) && cache_stale;
-            self.refresh_disk_state_inner(want_cache);
+            self.refresh_disk_state();
+            if self.tab == Tab::Settings {
+                let cache_stale = self
+                    .last_cache_scan
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
+                if cache_stale {
+                    self.refresh_cache_buckets();
+                }
+            }
             if self.tab == Tab::Saves {
                 self.refresh_saves();
             }
@@ -2586,7 +2796,13 @@ impl eframe::App for LauncherApp {
         if was_running && !self.is_running() {
             self.stats = backend::load_stats();
         }
-        if self.is_running() {
+        if self.is_running()
+            || now_installing
+            || self.disk_scan_busy.load(Ordering::Acquire)
+            || self.cache_scan_busy.load(Ordering::Acquire)
+            || self.launcher_updating.load(Ordering::Acquire)
+            || self.launcher_checking.load(Ordering::Acquire)
+        {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
     }
