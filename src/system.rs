@@ -9,6 +9,8 @@ pub struct HardwareInfo {
     pub cpu_name: String,
     pub cpu_threads: usize,
     pub ram_gb: u64,
+    pub pagefile_total_gb: u64,
+    pub disk_free_gb: Option<u64>,
     pub gpu_name: String,
     pub vram_mb: u64,
 }
@@ -49,17 +51,20 @@ impl HardwareInfo {
             cpu_name: format!("{cpu_threads}-thread CPU"),
             cpu_threads,
             ram_gb: 16,
+            pagefile_total_gb: 0,
+            disk_free_gb: None,
             gpu_name: "Detecting GPU...".to_string(),
             vram_mb: 0,
         }
     }
 
-    pub fn detect() -> Self {
+    pub fn detect(install_dir: &Path) -> Self {
         let cpu_threads = std::thread::available_parallelism().map_or(8, |n| n.get());
         let cpu_name = detect_cpu_name().unwrap_or_else(|| format!("{cpu_threads}-thread CPU"));
-        let ram_gb = detect_ram_gb().unwrap_or(16);
+        let (ram_gb, pagefile_total_gb) = detect_memory_gb();
+        let disk_free_gb = detect_free_disk_gb(install_dir);
         let (gpu_name, vram_mb) = detect_gpu();
-        Self { cpu_name, cpu_threads, ram_gb, gpu_name, vram_mb }
+        Self { cpu_name, cpu_threads, ram_gb, pagefile_total_gb, disk_free_gb, gpu_name, vram_mb }
     }
 
     pub fn readiness(&self) -> ReadinessTier {
@@ -80,7 +85,7 @@ impl HardwareInfo {
         }
     }
 
-    /// Applies optimal Infinite v0.6.0 settings tailored to this machine's detected GPU & RAM.
+    /// Applies optimal Infinite v1.0.0 settings tailored to this machine's detected GPU, CPU & RAM.
     pub fn apply_auto_tune(&self, cfg: &mut AppConfig) -> String {
         let tier = self.readiness();
         cfg.apply_preset(tier.preset());
@@ -89,12 +94,19 @@ impl HardwareInfo {
             cfg.upscaler = "dlss".into();
         } else if g.contains("radeon") || g.contains("amd") {
             cfg.upscaler = "fsr".into();
+        } else if g.contains("arc") || g.contains("intel") {
+            cfg.upscaler = "xess".into();
         } else {
             cfg.upscaler = "auto".into();
         }
-        // Enable VRAM pre-warming if system has >= 24 GB RAM
         cfg.heap_ahead = self.ram_gb >= 24;
         cfg.descriptor_stripes = if self.cpu_threads >= 12 { 1 } else { 0 };
+        cfg.defer_lists = if self.cpu_threads >= 12 { "on".into() } else { "auto".into() };
+        cfg.async_compute = true;
+        cfg.submit_ahead = if self.cpu_threads >= 8 { "on".into() } else { "off".into() };
+        cfg.hybrid_mem = "auto".into();
+        cfg.async_alloc_reset = true;
+        cfg.driver_bg_low = self.cpu_threads >= 12;
         if self.vram_mb > 0 && self.vram_mb <= 8_500 {
             cfg.stream_budget = "2500".into();
         } else {
@@ -123,25 +135,138 @@ fn detect_cpu_name() -> Option<String> {
                 }
             }
         }
-    } else if let Ok(id) = std::env::var("PROCESSOR_IDENTIFIER")
-        && !id.trim().is_empty()
-    {
-        return Some(id.trim().to_string());
+    } else {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            let mut reg = Command::new("reg");
+            reg.args(["query", r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0", "/v", "ProcessorNameString"]);
+            reg.creation_flags(0x0800_0000);
+            if let Ok(out) = reg.output()
+                && out.status.success()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    if let Some((_, rhs)) = line.split_once("REG_SZ") {
+                        let clean = rhs.trim();
+                        if !clean.is_empty() {
+                            return Some(clean.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(id) = std::env::var("PROCESSOR_IDENTIFIER")
+            && !id.trim().is_empty()
+        {
+            return Some(id.trim().to_string());
+        }
     }
     None
 }
 
-fn detect_ram_gb() -> Option<u64> {
-    if cfg!(target_os = "linux") {
-        let raw = std::fs::read_to_string("/proc/meminfo").ok()?;
-        for line in raw.lines() {
-            if let Some(rest) = line.strip_prefix("MemTotal:") {
-                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-                return Some((kb + 524_288) / 1_048_576);
+fn detect_memory_gb() -> (u64, u64) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(raw) = std::fs::read_to_string("/proc/meminfo") {
+            let mut mem_kb = 0u64;
+            let mut swap_kb = 0u64;
+            for line in raw.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    mem_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                } else if let Some(rest) = line.strip_prefix("SwapTotal:") {
+                    swap_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                }
+            }
+            if mem_kb > 0 {
+                return ((mem_kb + 524_288) / 1_048_576, (mem_kb + swap_kb + 524_288) / 1_048_576);
             }
         }
+        (16, 16)
     }
-    None
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut st = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        if unsafe { GlobalMemoryStatusEx(&mut st) } != 0 && st.ull_total_phys > 0 {
+            let gib = 1024u64 * 1024 * 1024;
+            let phys = (st.ull_total_phys + gib / 2) / gib;
+            let pf = (st.ull_total_page_file + gib / 2) / gib;
+            return (phys.max(1), pf.max(phys));
+        }
+        (16, 16)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        (16, 16)
+    }
+}
+
+fn detect_free_disk_gb(path: &Path) -> Option<u64> {
+    let probe = if path.exists() {
+        path
+    } else {
+        path.parent().filter(|p| p.exists()).unwrap_or_else(|| Path::new("."))
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let out = Command::new("df").args(["-BG", "--output=avail"]).arg(probe).output().ok()?;
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let val = text.lines().nth(1)?.trim().trim_end_matches('G');
+            return val.parse::<u64>().ok();
+        }
+        None
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetDiskFreeSpaceExW(
+                dir: *const u16,
+                free_caller: *mut u64,
+                total: *mut u64,
+                total_free: *mut u64,
+            ) -> i32;
+        }
+        let wide: Vec<u16> = probe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let (mut free, mut total, mut total_free) = (0u64, 0u64, 0u64);
+        if unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, &mut total_free) } != 0 {
+            return Some(free / (1024 * 1024 * 1024));
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = probe;
+        None
+    }
 }
 
 fn detect_gpu() -> (String, u64) {

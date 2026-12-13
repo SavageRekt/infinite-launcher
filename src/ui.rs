@@ -12,9 +12,10 @@ use egui::{
 
 use crate::backend::{self, LogEntry, LogKind, ReleaseInfo, RunningChild, Stats};
 use crate::config::{
-    AppConfig, FRAME_GEN_MODES, FRAME_RATES, Licenses, PerfPreset, Profile, REFLEX_MODES, RESOLUTIONS,
-    TEXTURE_DETAILS, UPSCALER_SCALES, UPSCALERS,
+    AppConfig, AUTO_ON_OFF, DEFER_LIST_MODES, FP_FOV_VALUES, FRAME_GEN_MODES, FRAME_RATES, Licenses, PerfPreset,
+    Profile, REFLEX_MODES, RESOLUTIONS, TEXTURE_DETAILS, UPSCALER_SCALES, UPSCALERS,
 };
+use crate::mods::{self, ModEntry, ModMenuKind, ModMenuStatus};
 use crate::saves::{self, LiveSaveSummary, SaveBackup};
 use crate::system::{HardwareInfo, TelemetryTracker};
 use crate::theme::{
@@ -25,10 +26,19 @@ use crate::theme::{
 struct DiskStateSnapshot {
     game_found: bool,
     installed: bool,
+    shaders_ok: bool,
     version: Option<String>,
     upscalers: [Option<String>; 3],
     buckets: Option<Vec<(&'static str, PathBuf, u64)>>,
     wine_ok: bool,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct LaunchDirectives {
+    pub initial_tab: Option<Tab>,
+    pub auto_play: bool,
+    pub exit_on_close: bool,
+    pub profile_override: Option<Profile>,
 }
 
 struct SavesSnapshot {
@@ -47,13 +57,14 @@ pub enum Tab {
     Play,
     Setup,
     Graphics,
+    Mods,
     Saves,
     Controls,
     Logs,
     Settings,
 }
 
-const NAV: [Tab; 6] = [Tab::Play, Tab::Setup, Tab::Graphics, Tab::Saves, Tab::Controls, Tab::Logs];
+const NAV: [Tab; 7] = [Tab::Play, Tab::Setup, Tab::Graphics, Tab::Mods, Tab::Saves, Tab::Controls, Tab::Logs];
 
 impl Tab {
     fn label(self) -> &'static str {
@@ -61,6 +72,7 @@ impl Tab {
             Self::Play => "Play",
             Self::Setup => "Setup",
             Self::Graphics => "Graphics",
+            Self::Mods => "Mods",
             Self::Saves => "Saves",
             Self::Controls => "Controls",
             Self::Logs => "Logs",
@@ -82,8 +94,24 @@ pub struct LauncherApp {
     pub logs: VecDeque<LogEntry>,
     pub log_filter: Option<LogKind>,
     pub log_search: String,
+    pub log_auto_scroll: bool,
     pub stats: Stats,
     pub latest: Arc<Mutex<Option<ReleaseInfo>>>,
+    pub releases: Arc<Mutex<Vec<ReleaseInfo>>>,
+    pub selected_notes_idx: usize,
+    pub selected_install_tag: String,
+    pub warming_shaders: Arc<AtomicBool>,
+    pub mod_entries: Vec<ModEntry>,
+    pub mod_menu_statuses: [ModMenuStatus; 2],
+    pub mod_menu_latest: Arc<Mutex<[Option<String>; 2]>>,
+    pub mod_busy: Arc<AtomicBool>,
+    pub was_mod_busy: bool,
+    pub mod_status: String,
+    pub shortcut_status: String,
+    pub exit_on_close: bool,
+    pub pending_auto_play: bool,
+    pub minimized_for_game: bool,
+    pub cached_shaders_ok: bool,
     pub launcher_latest: Arc<Mutex<Option<ReleaseInfo>>>,
     pub launcher_updating: Arc<AtomicBool>,
     pub launcher_checking: Arc<AtomicBool>,
@@ -280,59 +308,9 @@ fn toggle_switch(ui: &mut Ui, on: &mut bool, animated: bool, pal: &Palette) -> b
     ui.painter().rect_filled(rect, CornerRadius::same(12), bg);
     ui.painter().rect_stroke(rect, CornerRadius::same(12), Stroke::new(1.0_f32, lerp_color(pal.outline, pal.accent_b, t * 0.7)), StrokeKind::Inside);
     let cx = rect.left() + 12.0 + t * (rect.width() - 24.0);
-    ui.painter().circle_filled(egui::pos2(cx, rect.center().y), 8.5, Color32::WHITE);
+    let thumb = lerp_color(contrast(pal.card_hi), contrast(pal.accent_a), t);
+    ui.painter().circle_filled(egui::pos2(cx, rect.center().y), 8.5, thumb);
     changed
-}
-
-/// Renders a glowing neon FPS & frame-time sparkline chart.
-fn fps_sparkline(ui: &mut Ui, telemetry: &TelemetryTracker, target_fps: u32, pal: &Palette) {
-    let desired = Vec2::new(ui.available_width().min(310.0), 66.0);
-    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(14), with_alpha(pal.window, 175));
-    p.rect_stroke(rect, CornerRadius::same(14), Stroke::new(1.0_f32, with_alpha(pal.accent_a, 75)), StrokeKind::Inside);
-
-    if telemetry.samples.len() < 2 {
-        p.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            "Live FPS telemetry ready",
-            FontId::proportional(12.0),
-            pal.muted,
-        );
-        return;
-    }
-
-    let inner = rect.shrink2(Vec2::new(10.0, 10.0));
-    let max_fps = (target_fps as f32 * 1.25).max(75.0);
-    // Target FPS dashed reference line
-    let target_y = inner.bottom() - ((target_fps as f32 / max_fps).clamp(0.0, 1.0) * inner.height());
-    p.line_segment(
-        [egui::pos2(inner.left(), target_y), egui::pos2(inner.right(), target_y)],
-        Stroke::new(1.0_f32, with_alpha(pal.accent_b, 90)),
-    );
-
-    let n = telemetry.samples.len();
-    let mut pts = Vec::with_capacity(n);
-    for (i, s) in telemetry.samples.iter().enumerate() {
-        let x = inner.left() + (i as f32 / (n - 1).max(1) as f32) * inner.width();
-        let y = inner.bottom() - (s.fps / max_fps).clamp(0.0, 1.0) * inner.height();
-        pts.push(egui::pos2(x, y));
-    }
-    // Soft neon glow stroke behind the crisp foreground curve
-    p.add(egui::Shape::line(pts.clone(), Stroke::new(4.5_f32, with_alpha(pal.accent_a, 48))));
-    p.add(egui::Shape::line(pts, Stroke::new(2.0_f32, pal.accent_a)));
-
-    if let Some(cur) = telemetry.current() {
-        let label = format!("{:.0} fps  •  1% {:.0}  •  {:.1} ms", cur.fps, telemetry.one_percent_low(), cur.ms);
-        p.text(
-            egui::pos2(rect.left() + 10.0, rect.top() + 8.0),
-            Align2::LEFT_TOP,
-            label,
-            FontId::monospace(10.5),
-            pal.text,
-        );
-    }
 }
 
 /// Renders a stacked color bar visualizing disk usage across cache buckets.
@@ -395,6 +373,17 @@ fn draw_icon(p: &egui::Painter, c: egui::Pos2, tab: Tab, col: Color32) {
         Tab::Graphics => {
             p.rect_stroke(Rect::from_center_size(c - Vec2::new(0.0, 2.0), Vec2::new(20.0, 13.0)), CornerRadius::same(3), s, StrokeKind::Middle);
             p.line_segment([c + Vec2::new(-5.0, 9.0), c + Vec2::new(5.0, 9.0)], s);
+        }
+        Tab::Mods => {
+            // Crisp modular 2x2 tile icon matching the minimalist rail stroke style.
+            for (dx, dy) in [(-4.5, -4.5), (4.5, -4.5), (-4.5, 4.5), (4.5, 4.5)] {
+                p.rect_stroke(
+                    Rect::from_center_size(c + Vec2::new(dx, dy), Vec2::splat(6.5)),
+                    CornerRadius::same(2),
+                    s,
+                    StrokeKind::Middle,
+                );
+            }
         }
         Tab::Saves => {
             p.rect_stroke(Rect::from_center_size(c, Vec2::new(16.0, 16.0)), CornerRadius::same(2), s, StrokeKind::Middle);
@@ -467,9 +456,49 @@ fn fmt_time(secs: u64) -> String {
     if secs >= 3600 { format!("{}h {}m", secs / 3600, (secs % 3600) / 60) } else { format!("{}m", secs / 60) }
 }
 
+/// Theme-accented live FPS / frame-time sparkline matching the launcher's card aesthetic.
+fn telemetry_sparkline(ui: &mut Ui, tracker: &TelemetryTracker, pal: &Palette) {
+    let h = 44.0;
+    let w = ui.available_width().max(180.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(10), pal.card_hi);
+    p.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0_f32, with_alpha(pal.outline, 120)), StrokeKind::Inside);
+    if tracker.samples.len() < 2 {
+        return;
+    }
+    let inner = rect.shrink2(Vec2::new(8.0, 6.0));
+    let max_fps = tracker.samples.iter().map(|s| s.fps).fold(60.0_f32, f32::max).max(60.0);
+    // Reference 60 fps guide line
+    let y60 = inner.bottom() - (60.0 / max_fps).clamp(0.0, 1.0) * inner.height();
+    p.line_segment(
+        [egui::pos2(inner.left(), y60), egui::pos2(inner.right(), y60)],
+        Stroke::new(1.0_f32, with_alpha(pal.muted, 70)),
+    );
+    let n = tracker.samples.len();
+    let step = inner.width() / (n - 1) as f32;
+    let mut pts = Vec::with_capacity(n);
+    for (i, s) in tracker.samples.iter().enumerate() {
+        let x = inner.left() + i as f32 * step;
+        let y = inner.bottom() - (s.fps / max_fps).clamp(0.0, 1.0) * inner.height();
+        pts.push(egui::pos2(x, y));
+    }
+    let col = lerp_color(pal.accent_a, pal.accent_b, 0.45);
+    p.add(egui::Shape::line(pts.clone(), Stroke::new(4.5_f32, with_alpha(col, 48))));
+    for pair in pts.windows(2) {
+        p.line_segment([pair[0], pair[1]], Stroke::new(2.0_f32, col));
+    }
+    if let Some(&last) = pts.last() {
+        p.circle_filled(last, 3.0, pal.accent_b);
+    }
+}
+
 impl LauncherApp {
-    pub fn new(initial_tab: Option<Tab>, egui_ctx: egui::Context) -> Self {
-        let config = AppConfig::load();
+    pub fn new(directives: LaunchDirectives, egui_ctx: egui::Context) -> Self {
+        let mut config = AppConfig::load();
+        if let Some(prof) = directives.profile_override {
+            config.profile = prof;
+        }
         let repaired_bin = backend::repair_nested_bin(&config.install_dir);
         let (log_tx, log_rx) = mpsc::channel();
         backend::push_log(&log_tx, LogKind::Info, format!("Ready on {} ({}).", std::env::consts::OS, std::env::consts::ARCH));
@@ -478,19 +507,25 @@ impl LauncherApp {
         }
         backend::cleanup_old_launcher_binary();
         let latest: Arc<Mutex<Option<ReleaseInfo>>> = Arc::new(Mutex::new(None));
+        let releases: Arc<Mutex<Vec<ReleaseInfo>>> = Arc::new(Mutex::new(Vec::new()));
         let launcher_latest: Arc<Mutex<Option<ReleaseInfo>>> = Arc::new(Mutex::new(None));
         let launcher_updating = Arc::new(AtomicBool::new(false));
         let launcher_checking = Arc::new(AtomicBool::new(false));
         let (launcher_update_tx, launcher_update_rx) = mpsc::channel();
         let upscaler_latest: Arc<Mutex<[Option<String>; 3]>> = Arc::new(Mutex::new([None, None, None]));
+        let mod_menu_latest: Arc<Mutex<[Option<String>; 2]>> = Arc::new(Mutex::new([None, None]));
         let installing = Arc::new(AtomicBool::new(false));
+        let warming_shaders = Arc::new(AtomicBool::new(false));
+        let mod_busy = Arc::new(AtomicBool::new(false));
         {
-            let (cfg, slot, tx, busy, up_slot, ctx) = (
+            let (cfg, slot, rels_slot, tx, busy, up_slot, menu_slot, ctx) = (
                 config.clone(),
                 latest.clone(),
+                releases.clone(),
                 log_tx.clone(),
                 installing.clone(),
                 upscaler_latest.clone(),
+                mod_menu_latest.clone(),
                 egui_ctx.clone(),
             );
             let launcher_slot = launcher_latest.clone();
@@ -516,11 +551,13 @@ impl LauncherApp {
                         }
                     }
                 }
-                let rel = backend::latest_release(&cfg.release_repo, tok.as_deref());
+                let all_rels = backend::fetch_releases(&cfg.release_repo, tok.as_deref()).unwrap_or_default();
+                let rel = all_rels.first().cloned();
                 let newer = match (&rel, cfg.installed_version()) {
                     (Some(r), Some(have)) => backend::is_newer(&r.tag_name, &have),
                     _ => false,
                 };
+                *rels_slot.lock().unwrap_or_else(|e| e.into_inner()) = all_rels;
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = rel;
                 ctx.request_repaint();
                 if newer && cfg.auto_update {
@@ -534,15 +571,22 @@ impl LauncherApp {
                         ctx.request_repaint();
                     }
                 }
+                for (i, mk) in ModMenuKind::ALL.iter().enumerate() {
+                    if let Ok(r) = mods::fetch_latest_menu(*mk, tok.as_deref()) {
+                        menu_slot.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(r.tag_name);
+                        ctx.request_repaint();
+                    }
+                }
             });
         }
-        // Run slow startup probes (nvidia-smi, play.log tail) off the UI thread so the window opens instantly.
+        // Run slow startup probes (nvidia-smi, RAM/disk, play.log tail) off the UI thread so the window opens instantly.
         let (startup_tx, startup_rx) = mpsc::channel();
         {
+            let install_dir = config.install_dir.clone();
             let play_log = config.install_dir.join("logs").join("play.log");
             let ctx = egui_ctx.clone();
             std::thread::spawn(move || {
-                let hardware = HardwareInfo::detect();
+                let hardware = HardwareInfo::detect(&install_dir);
                 let mut telemetry = TelemetryTracker::default();
                 telemetry.load_from_log(&play_log);
                 let _ = startup_tx.send(StartupSnapshot { hardware, telemetry });
@@ -557,17 +601,21 @@ impl LauncherApp {
         let (disk_tx, disk_rx) = mpsc::channel();
         let (cache_tx, cache_rx) = mpsc::channel();
         let (saves_tx, saves_rx) = mpsc::channel();
-        // Fast build/install/upscaler probes take <1 ms; run immediately so Play shows READY on frame 1
-        // instead of waiting behind a multi-second Windows recursive shader/pipeline cache walk.
         let cached_game_found = config.game_found();
         let cached_installed = config.installed();
+        let cached_shaders_ok = config.shader_replace_present();
         let cached_version = config.installed_version();
         let cached_upscalers = [
             backend::upscaler_version(&config, backend::UpscalerKind::Dlss),
             backend::upscaler_version(&config, backend::UpscalerKind::Fsr),
             backend::upscaler_version(&config, backend::UpscalerKind::Streamline),
         ];
-        let start_tab = initial_tab.unwrap_or(Tab::Play);
+        let mod_entries = mods::list_mods(&config.install_dir);
+        let mod_menu_statuses = [
+            mods::menu_status(&config.install_dir, ModMenuKind::Menyoo),
+            mods::menu_status(&config.install_dir, ModMenuKind::Kerosene),
+        ];
+        let start_tab = directives.initial_tab.unwrap_or(Tab::Play);
         let mut app = Self {
             config,
             tab: start_tab,
@@ -581,8 +629,24 @@ impl LauncherApp {
             logs: VecDeque::new(),
             log_filter: None,
             log_search: String::new(),
+            log_auto_scroll: true,
             stats: backend::load_stats(),
             latest,
+            releases,
+            selected_notes_idx: 0,
+            selected_install_tag: String::new(),
+            warming_shaders,
+            mod_entries,
+            mod_menu_statuses,
+            mod_menu_latest,
+            mod_busy,
+            was_mod_busy: false,
+            mod_status: String::new(),
+            shortcut_status: String::new(),
+            exit_on_close: directives.exit_on_close,
+            pending_auto_play: directives.auto_play,
+            minimized_for_game: false,
+            cached_shaders_ok,
             launcher_latest,
             launcher_updating,
             launcher_checking,
@@ -694,6 +758,7 @@ impl LauncherApp {
             let snap = DiskStateSnapshot {
                 game_found: cfg.game_found(),
                 installed: cfg.installed(),
+                shaders_ok: cfg.shader_replace_present(),
                 version: cfg.installed_version(),
                 upscalers: [
                     backend::upscaler_version(&cfg, backend::UpscalerKind::Dlss),
@@ -810,20 +875,51 @@ impl LauncherApp {
         });
     }
 
+    fn refresh_mods(&mut self) {
+        self.mod_entries = mods::list_mods(&self.config.install_dir);
+        self.mod_menu_statuses = [
+            mods::menu_status(&self.config.install_dir, ModMenuKind::Menyoo),
+            mods::menu_status(&self.config.install_dir, ModMenuKind::Kerosene),
+        ];
+    }
+
     fn start_game(&mut self) {
+        self.warming_shaders.store(false, Ordering::Release);
         let cfg = self.config.clone();
         let (child, tx) = (self.running.clone(), self.log_tx.clone());
         std::thread::spawn(move || backend::launch_game(cfg, child, tx));
+        if self.config.minimize_on_play && !self.exit_on_close {
+            self.minimized_for_game = true;
+            self.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+    }
+
+    fn start_shader_warmup(&mut self) {
+        if self.is_running() {
+            return;
+        }
+        self.warming_shaders.store(true, Ordering::Release);
+        let cfg = self.config.clone();
+        let (child, tx, warming) = (self.running.clone(), self.log_tx.clone(), self.warming_shaders.clone());
+        std::thread::spawn(move || {
+            backend::prepare_shaders(cfg, child, tx);
+            warming.store(false, Ordering::Release);
+        });
+        self.tab = Tab::Logs;
     }
 
     fn start_install(&mut self) {
+        self.start_install_tag(None);
+    }
+
+    fn start_install_tag(&mut self, tag: Option<String>) {
         if self.installing.load(Ordering::Acquire) {
             return;
         }
         let cfg = self.config.clone();
         let tx = self.log_tx.clone();
         let busy = self.installing.clone();
-        std::thread::spawn(move || backend::install_latest(cfg, tx, busy));
+        std::thread::spawn(move || backend::install_release(cfg, tag, tx, busy));
         self.tab = Tab::Logs;
     }
 
@@ -960,8 +1056,9 @@ impl LauncherApp {
                 ui.add_space(16.0);
                 ui.horizontal_wrapped(|ui| {
                     if running {
-                        if button(ui, "Stop", Look::Danger, 15.0, 44.0, 22, 120.0, pal)
-                            .on_hover_text("Stop the running game process.")
+                        let stop_lbl = if self.warming_shaders.load(Ordering::Acquire) { "Stop Warm-Up" } else { "Stop" };
+                        if button(ui, stop_lbl, Look::Danger, 15.0, 44.0, 22, 134.0, pal)
+                            .on_hover_text("Stop the running process.")
                             .clicked()
                         {
                             backend::stop_game(&self.running, &self.log_tx);
@@ -977,6 +1074,13 @@ impl LauncherApp {
                         if clicked {
                             self.start_game();
                             self.tab = Tab::Logs;
+                        }
+                        if ready
+                            && pill(ui, "Warm Up Shaders", false, pal)
+                                .on_hover_text("Pre-compile gameplay shaders ahead of time (larp prepare-shaders) to eliminate first-run stutter.")
+                                .clicked()
+                        {
+                            self.start_shader_warmup();
                         }
                     }
                     egui::ComboBox::from_id_salt("play_profile_combo")
@@ -1221,14 +1325,47 @@ impl LauncherApp {
                         } else {
                             "Auto VRAM".to_string()
                         };
+                        let disk_txt = self
+                            .hardware
+                            .disk_free_gb
+                            .map(|g| format!("  •  {g} GB free"))
+                            .unwrap_or_default();
                         ui.label(
                             RichText::new(format!(
-                                "{} ({vram_txt})  •  {} ({} threads)  •  {} GB RAM",
+                                "{} ({vram_txt})  •  {} ({} threads)  •  {} GB RAM{disk_txt}",
                                 self.hardware.gpu_name, self.hardware.cpu_name, self.hardware.cpu_threads, self.hardware.ram_gb
                             ))
                             .size(12.0)
                             .color(pal.muted),
                         );
+                        if self.hardware.ram_gb <= 16 && self.hardware.pagefile_total_gb > 0 && self.hardware.pagefile_total_gb < 32 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Tip: 16 GB RAM detected with {} GB commit limit — a 32 GB pagefile prevents loading crashes.",
+                                    self.hardware.pagefile_total_gb
+                                ))
+                                .size(11.5)
+                                .color(pal.warning),
+                            );
+                        } else if self.hardware.disk_free_gb.is_some_and(|g| g < 10) {
+                            ui.label(
+                                RichText::new("Tip: Less than 10 GB free on the cache drive — shader warm-up needs headroom.")
+                                    .size(11.5)
+                                    .color(pal.warning),
+                            );
+                        }
+                        if !self.telemetry.samples.is_empty() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Last session telemetry: {:.1} avg FPS  •  {:.1} 1% low  •  ({} samples)",
+                                    self.telemetry.avg_fps(),
+                                    self.telemetry.one_percent_low(),
+                                    self.telemetry.samples.len()
+                                ))
+                                .size(11.5)
+                                .color(pal.accent_a),
+                            );
+                        }
                         if !self.auto_tune_msg.is_empty() {
                             ui.label(RichText::new(&self.auto_tune_msg).size(12.0).color(pal.success));
                         }
@@ -1283,13 +1420,23 @@ impl LauncherApp {
         ui.add_space(6.0);
         let upd = self.update_available();
         let is_installing = self.installing.load(Ordering::Acquire);
-        let rows: Vec<(String, bool, Tab, bool)> = vec![
+        let mut rows: Vec<(String, bool, Tab, bool)> = vec![
             ("Game folder configured".to_string(), self.cached_game_found, Tab::Setup, false),
-            ("Runtime installed".to_string(), self.cached_installed, Tab::Setup, false),
+            (
+                if self.cached_installed && !self.cached_shaders_ok {
+                    "Runtime installed (missing shader-replace/ — reinstall or repair)".to_string()
+                } else {
+                    "Runtime & compiled shaders installed".to_string()
+                },
+                self.cached_installed && self.cached_shaders_ok,
+                Tab::Setup,
+                false,
+            ),
             (match &upd { Some(t) => format!("Up to date (update {t} available)"), None => "Up to date".into() }, upd.is_none() && self.cached_installed, Tab::Setup, false),
-            ("Wine / Proton found".to_string(), self.wine_ok, Tab::Settings, true),
         ];
-        let rows = if cfg!(target_os = "linux") { rows } else { rows.into_iter().take(3).collect() };
+        if cfg!(target_os = "linux") {
+            rows.push(("Wine / Proton found".to_string(), self.wine_ok, Tab::Settings, true));
+        }
         for (row_i, (text, ok, target, is_wine)) in rows.into_iter().enumerate() {
             let row = card().fill(pal.card).inner_margin(Margin::symmetric(18, 12)).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -1315,12 +1462,34 @@ impl LauncherApp {
             ui.add_space(2.0);
         }
         ui.add_space(14.0);
-        ui.label(RichText::new("Release notes").size(20.0).color(pal.text));
+        let all_rels = self.releases.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Release notes").size(20.0).color(pal.text));
+            if all_rels.len() > 1 {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let idx = self.selected_notes_idx.min(all_rels.len().saturating_sub(1));
+                    let sel_tag = all_rels.get(idx).map(|r| r.tag_name.as_str()).unwrap_or("Latest");
+                    egui::ComboBox::from_id_salt("play_notes_ver")
+                        .selected_text(sel_tag)
+                        .width(120.0)
+                        .show_ui(ui, |ui| {
+                            for (i, rel) in all_rels.iter().take(12).enumerate() {
+                                if ui.selectable_label(idx == i, &rel.tag_name).clicked() {
+                                    self.selected_notes_idx = i;
+                                }
+                            }
+                        });
+                });
+            }
+        });
         ui.add_space(6.0);
-        let notes = self.latest.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let shown_rel = all_rels
+            .get(self.selected_notes_idx)
+            .cloned()
+            .or_else(|| self.latest.lock().unwrap_or_else(|e| e.into_inner()).clone());
         card().fill(pal.card).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            match notes {
+            match shown_rel {
                 Some(r) => {
                     ui.label(RichText::new(&r.tag_name).size(15.0).color(pal.text));
                     ui.label(RichText::new(r.body.unwrap_or_default().trim()).size(13.0).color(pal.muted));
@@ -1377,7 +1546,7 @@ impl LauncherApp {
                 .color(pal.muted),
             );
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let label = if is_installing {
                     "Installing..."
                 } else {
@@ -1390,6 +1559,32 @@ impl LauncherApp {
                 if ui.add_enabled_ui(!is_installing, |ui| pill(ui, label, true, pal).on_hover_text("Download and install the latest Infinite runtime release.")).inner.clicked() {
                     self.start_install();
                 }
+                let all_rels = self.releases.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if !all_rels.is_empty() {
+                    let sel = if self.selected_install_tag.is_empty() {
+                        "Pick version...".to_string()
+                    } else {
+                        self.selected_install_tag.clone()
+                    };
+                    egui::ComboBox::from_id_salt("setup_ver_picker")
+                        .selected_text(sel)
+                        .width(135.0)
+                        .show_ui(ui, |ui| {
+                            for rel in all_rels.iter().take(12) {
+                                if ui.selectable_label(self.selected_install_tag == rel.tag_name, &rel.tag_name).clicked() {
+                                    self.selected_install_tag = rel.tag_name.clone();
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Select any release to install or roll back to.");
+                    if !self.selected_install_tag.is_empty()
+                        && ui.add_enabled_ui(!is_installing, |ui| pill(ui, "Install selected", false, pal)).inner.clicked()
+                    {
+                        let tag = self.selected_install_tag.clone();
+                        self.start_install_tag(Some(tag));
+                    }
+                }
                 if ui.add_enabled_ui(!is_installing, |ui| pill(ui, "Install from .zip", false, pal).on_hover_text("Install a local Infinite runtime .zip archive.")).inner.clicked()
                     && let Some(zip) = rfd::FileDialog::new().add_filter("Zip archive", &["zip"]).pick_file()
                 {
@@ -1398,6 +1593,15 @@ impl LauncherApp {
                     let busy = self.installing.clone();
                     std::thread::spawn(move || backend::install_from_zip(cfg, zip, tx, busy));
                     self.tab = Tab::Logs;
+                }
+                if self.cached_installed
+                    && self.cached_game_found
+                    && !self.is_running()
+                    && pill(ui, "Warm Up Shaders", false, pal)
+                        .on_hover_text("Pre-compile gameplay shaders before playing (larp prepare-shaders).")
+                        .clicked()
+                {
+                    self.start_shader_warmup();
                 }
                 if pill(ui, "Open folder", false, pal).on_hover_text("Open the Infinite runtime install folder.").clicked() {
                     let _ = std::fs::create_dir_all(&self.config.install_dir);
@@ -1511,6 +1715,29 @@ impl LauncherApp {
                 });
             });
         }
+        ui.add_space(12.0);
+        card().fill(pal.card).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new("Quick Folders").size(16.0).color(pal.text));
+            ui.label(RichText::new("Jump straight to any game, runtime, mod, save, or cache folder.").size(12.5).color(pal.muted));
+            ui.add_space(8.0);
+            let folders: [(&str, PathBuf); 6] = [
+                ("Game", self.config.game_dir.clone()),
+                ("Install", self.config.install_dir.clone()),
+                ("Mods", mods::mods_dir(&self.config.install_dir)),
+                ("Saves / Data", self.config.install_dir.join("data")),
+                ("Shader Cache", self.config.install_dir.join("cache")),
+                ("Logs", self.config.install_dir.join("logs")),
+            ];
+            ui.horizontal_wrapped(|ui| {
+                for (lbl, path) in folders {
+                    if !path.as_os_str().is_empty() && choice(ui, lbl, false, pal).on_hover_text(path.to_string_lossy()).clicked() {
+                        let _ = std::fs::create_dir_all(&path);
+                        let _ = open::that(&path);
+                    }
+                }
+            });
+        });
         if changed {
             backend::write_options(&self.config);
             self.config.save();
@@ -1822,6 +2049,37 @@ impl LauncherApp {
                     ui.label(RichText::new(if self.config.dlss_reactive { "On" } else { "Off (Recommended)" }).size(12.5).color(pal.muted));
                 });
                 ui.end_row();
+
+                ui.label(RichText::new("First-Person FOV").color(pal.muted))
+                    .on_hover_text("Horizontal first-person FOV at 16:9 (LARP_FP_FOV). Default keeps console FOV.");
+                let fov_txt = if self.config.first_person_fov == "default" {
+                    "Default".to_string()
+                } else {
+                    format!("{}°", self.config.first_person_fov)
+                };
+                egui::ComboBox::from_id_salt("gfx_fp_fov")
+                    .selected_text(fov_txt)
+                    .width(180.0)
+                    .show_ui(ui, |ui| {
+                        for v in FP_FOV_VALUES {
+                            let lbl = if v == "default" { "Default".to_string() } else { format!("{v}°") };
+                            if ui.selectable_label(self.config.first_person_fov == v, lbl).clicked() {
+                                self.config.first_person_fov = v.to_string();
+                                changed = true;
+                            }
+                        }
+                    });
+
+                ui.label(RichText::new("HDR / DLSS RR").color(pal.muted))
+                    .on_hover_text("Enable HDR output (LARP_HDR) or NVIDIA DLSS Ray Reconstruction (LARP_DLSS_RR).");
+                ui.horizontal(|ui| {
+                    changed |= toggle_switch(ui, &mut self.config.hdr, animated, pal);
+                    ui.label(RichText::new("HDR").size(12.5).color(pal.text));
+                    ui.add_space(8.0);
+                    changed |= toggle_switch(ui, &mut self.config.dlss_rr, animated, pal);
+                    ui.label(RichText::new("DLSS RR").size(12.5).color(pal.text));
+                });
+                ui.end_row();
             });
 
             ui.add_space(14.0);
@@ -1837,10 +2095,343 @@ impl LauncherApp {
                     .on_hover_text("Off skips intro logos straight to the main menu.");
             });
         });
+
+        ui.add_space(12.0);
+        card().fill(pal.card).stroke(Stroke::new(1.0_f32, with_alpha(pal.outline, 130))).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new("Infinite v1.0.0 Engine & Pipeline Tuning").size(16.0).color(pal.text));
+            ui.label(RichText::new("Parallel recording, async compute, ReBAR hybrid memory, and off-thread allocator recycling.").size(12.5).color(pal.muted));
+            ui.add_space(8.0);
+            egui::Grid::new("gfx_engine_grid").num_columns(4).spacing([18.0, 12.0]).show(ui, |ui| {
+                ui.label(RichText::new("Deferred thin lists").color(pal.muted))
+                    .on_hover_text("Parallelizes D3D12 command list translation across worker threads (LARP_DEFER_LISTS).");
+                let defer_lbl = DEFER_LIST_MODES.iter().find(|(k, _)| *k == self.config.defer_lists).map_or("On", |(_, l)| *l);
+                egui::ComboBox::from_id_salt("gfx_defer")
+                    .selected_text(defer_lbl)
+                    .width(190.0)
+                    .show_ui(ui, |ui| {
+                        for (k, l) in DEFER_LIST_MODES {
+                            if ui.selectable_label(self.config.defer_lists == k, l).clicked() {
+                                self.config.defer_lists = k.to_string();
+                                changed = true;
+                            }
+                        }
+                    });
+
+                ui.label(RichText::new("Submit-ahead thread").color(pal.muted))
+                    .on_hover_text("Offloads queue submission & fences onto larp-submit-ahead (LARP_SUBMIT_AHEAD).");
+                let sa_lbl = AUTO_ON_OFF.iter().find(|(k, _)| *k == self.config.submit_ahead).map_or("Auto", |(_, l)| *l);
+                egui::ComboBox::from_id_salt("gfx_submit_ahead")
+                    .selected_text(sa_lbl)
+                    .width(180.0)
+                    .show_ui(ui, |ui| {
+                        for (k, l) in AUTO_ON_OFF {
+                            if ui.selectable_label(self.config.submit_ahead == k, l).clicked() {
+                                self.config.submit_ahead = k.to_string();
+                                changed = true;
+                            }
+                        }
+                    });
+                ui.end_row();
+
+                ui.label(RichText::new("Hybrid memory (ReBAR)").color(pal.muted))
+                    .on_hover_text("Auto promotes zero-copy GPU_UPLOAD direct writes on native Windows >=16 GB ReBAR GPUs (LARP_HYBRID_MEM).");
+                let hm_lbl = AUTO_ON_OFF.iter().find(|(k, _)| *k == self.config.hybrid_mem).map_or("Auto", |(_, l)| *l);
+                egui::ComboBox::from_id_salt("gfx_hybrid_mem")
+                    .selected_text(hm_lbl)
+                    .width(190.0)
+                    .show_ui(ui, |ui| {
+                        for (k, l) in AUTO_ON_OFF {
+                            if ui.selectable_label(self.config.hybrid_mem == k, l).clicked() {
+                                self.config.hybrid_mem = k.to_string();
+                                changed = true;
+                            }
+                        }
+                    });
+
+                ui.label(RichText::new("Async compute queue").color(pal.muted))
+                    .on_hover_text("Runs console compute work on a dedicated D3D12 COMPUTE queue (LARP_ASYNC_COMPUTE).");
+                ui.horizontal(|ui| {
+                    changed |= toggle_switch(ui, &mut self.config.async_compute, animated, pal);
+                    ui.label(RichText::new(if self.config.async_compute { "On" } else { "Off" }).size(12.5).color(pal.muted));
+                });
+                ui.end_row();
+            });
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                changed |= toggle_switch(ui, &mut self.config.async_alloc_reset, animated, pal);
+                ui.label(RichText::new("Off-thread command allocator recycler (LARP_ASYNC_ALLOC_RESET)").size(13.0).color(pal.text));
+                ui.add_space(14.0);
+                changed |= toggle_switch(ui, &mut self.config.driver_bg_low, animated, pal);
+                ui.label(RichText::new("Low-priority driver background threads (LARP_DRIVER_BG_LOW)").size(13.0).color(pal.text));
+            });
+        });
         ui.add_space(10.0);
         ui.label(RichText::new("Tip: Press F10 in-game for live INFINITE SETTINGS and F9 for the performance overlay.").size(12.5).color(pal.muted));
         if changed {
             backend::write_options(&self.config);
+            self.config.save();
+        }
+    }
+
+    fn mods_page(&mut self, ui: &mut Ui, pal: &Palette) {
+        heading(
+            ui,
+            "Mods",
+            "1-click Menyoo DX12, Kerosene, and custom .asi / .dll plugins — loaded natively via Infinite's mods loader on Windows & Linux.",
+            pal,
+        );
+        let animated = self.config.theme.animations;
+        let mod_busy = self.mod_busy.load(Ordering::Acquire);
+        let mut changed_cfg = false;
+
+        card().fill(pal.card).stroke(Stroke::new(1.0_f32, with_alpha(pal.outline, 130))).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                changed_cfg |= toggle_switch(ui, &mut self.config.mods_enabled, animated, pal);
+                ui.label(
+                    RichText::new(if self.config.mods_enabled {
+                        "Load mods on launch (On)"
+                    } else {
+                        "Load mods on launch (Disabled — LARP_NO_MODS=1)"
+                    })
+                    .size(14.0)
+                    .color(if self.config.mods_enabled { pal.text } else { pal.warning }),
+                )
+                .on_hover_text("Master switch for all installed mods and .asi/.dll plugins.");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if pill(ui, "Open mods folder", false, pal).clicked() {
+                        let d = mods::mods_dir(&self.config.install_dir);
+                        let _ = std::fs::create_dir_all(&d);
+                        let _ = open::that(d);
+                    }
+                    if pill(ui, "Refresh", false, pal).clicked() {
+                        self.refresh_mods();
+                    }
+                    if ui
+                        .add_enabled_ui(!mod_busy, |ui| {
+                            pill(ui, "Install Mod (.zip / .asi / .dll)", true, pal)
+                                .on_hover_text("Install any mod archive (.zip — auto-detects Menyoo & Kerosene) or .asi/.dll plugin.")
+                        })
+                        .inner
+                        .clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Mods", &["zip", "asi", "dll", "rpf"])
+                            .pick_file()
+                    {
+                        match mods::install_mod(&self.config.install_dir, &path) {
+                            Ok(msg) => {
+                                self.mod_status = msg.clone();
+                                backend::push_log(&self.log_tx, LogKind::Info, msg);
+                                self.refresh_mods();
+                            }
+                            Err(e) => {
+                                self.mod_status = format!("Install failed: {e}");
+                                backend::push_log(&self.log_tx, LogKind::Error, self.mod_status.clone());
+                            }
+                        }
+                    }
+                });
+            });
+            if !self.mod_status.is_empty() {
+                ui.add_space(6.0);
+                let col = if self.mod_status.contains("failed") || self.mod_status.contains("Failed") {
+                    pal.danger
+                } else {
+                    pal.success
+                };
+                ui.label(RichText::new(&self.mod_status).size(12.5).color(col));
+            }
+        });
+
+        ui.add_space(12.0);
+        card().fill(pal.card).stroke(Stroke::new(1.0_f32, with_alpha(pal.outline, 130))).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new("Featured Mods").size(16.0).color(pal.text));
+            ui.label(
+                RichText::new("Installed cleanly into mods/ without replacing dxgi.dll or xinput1_4.dll — Menyoo DX12 and Kerosene can even run side by side.")
+                    .size(12.5)
+                    .color(pal.muted),
+            );
+            ui.add_space(10.0);
+            let upstream = self.mod_menu_latest.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            for (i, kind) in ModMenuKind::ALL.iter().enumerate() {
+                let st = self.mod_menu_statuses[i].clone();
+                let lat = upstream[i].as_deref();
+                let has_update = match (st.version.as_deref(), lat) {
+                    (Some(have), Some(newest)) => have == "installed" || have == "local" || backend::is_newer(newest, have),
+                    _ => false,
+                };
+                let row = Frame::new()
+                    .fill(pal.card_hi)
+                    .corner_radius(CornerRadius::same(16))
+                    .inner_margin(Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                            let dot = if !st.installed {
+                                pal.muted
+                            } else if !st.enabled {
+                                pal.warning
+                            } else {
+                                pal.success
+                            };
+                            ui.painter().circle_filled(r.center(), 5.0, dot);
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(kind.name()).size(15.0).color(pal.text));
+                                    let badge = match (&st.version, st.enabled, lat, has_update) {
+                                        (Some(v), true, Some(n), true) => format!("{v} -> {n} available"),
+                                        (Some(v), true, _, _) => format!("{v}  •  Active"),
+                                        (Some(v), false, _, _) => format!("{v}  •  Disabled"),
+                                        (None, _, Some(n), _) => format!("Latest {n}"),
+                                        (None, _, None, _) => "Not installed".to_string(),
+                                    };
+                                    let bcol = if !st.installed {
+                                        pal.muted
+                                    } else if !st.enabled || has_update {
+                                        pal.warning
+                                    } else {
+                                        pal.success
+                                    };
+                                    ui.label(RichText::new(badge).size(12.0).color(bcol));
+                                });
+                                ui.label(RichText::new(kind.subtitle()).size(12.0).color(pal.muted));
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if pill(ui, "GitHub", false, pal)
+                                    .on_hover_text(format!("Open https://github.com/{}", kind.repo()))
+                                    .clicked()
+                                {
+                                    let _ = open::that(format!("https://github.com/{}", kind.repo()));
+                                }
+                                if st.installed
+                                    && ui.add_enabled_ui(!mod_busy, |ui| pill(ui, "Uninstall", false, pal)).inner.clicked()
+                                {
+                                    match mods::uninstall_mod_menu(&self.config.install_dir, *kind) {
+                                        Ok(msg) => {
+                                            self.mod_status = msg.clone();
+                                            backend::push_log(&self.log_tx, LogKind::Info, msg);
+                                            self.refresh_mods();
+                                        }
+                                        Err(e) => self.mod_status = e,
+                                    }
+                                }
+                                if st.installed {
+                                    let tgl_lbl = if st.enabled { "Disable" } else { "Enable" };
+                                    if ui.add_enabled_ui(!mod_busy, |ui| pill(ui, tgl_lbl, false, pal)).inner.clicked() {
+                                        match mods::toggle_mod_menu(&self.config.install_dir, *kind) {
+                                            Ok(msg) => {
+                                                self.mod_status = msg.clone();
+                                                backend::push_log(&self.log_tx, LogKind::Info, msg);
+                                                self.refresh_mods();
+                                            }
+                                            Err(e) => self.mod_status = e,
+                                        }
+                                    }
+                                }
+                                let action_lbl = if mod_busy {
+                                    "Working..."
+                                } else if !st.installed {
+                                    "Install"
+                                } else if has_update {
+                                    "Update"
+                                } else {
+                                    "Reinstall"
+                                };
+                                if ui
+                                    .add_enabled_ui(!mod_busy, |ui| pill(ui, action_lbl, !st.installed || has_update, pal))
+                                    .inner
+                                    .clicked()
+                                {
+                                    let cfg = self.config.clone();
+                                    let tx = self.log_tx.clone();
+                                    let busy = self.mod_busy.clone();
+                                    let k = *kind;
+                                    self.mod_status = format!("Downloading {}...", k.name());
+                                    std::thread::spawn(move || mods::install_mod_menu(cfg, k, tx, busy));
+                                    self.tab = Tab::Logs;
+                                }
+                            });
+                        });
+                    });
+                hover_outline(ui, row.response.rect, 16, pal, ("mod_menu", i));
+                if i + 1 < ModMenuKind::ALL.len() {
+                    ui.add_space(8.0);
+                }
+            }
+        });
+
+        ui.add_space(12.0);
+        card().fill(pal.card).stroke(Stroke::new(1.0_f32, with_alpha(pal.outline, 130))).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let enabled_cnt = self.mod_entries.iter().filter(|m| m.enabled && !m.is_dir).count();
+            ui.label(
+                RichText::new(format!(
+                    "Installed Files in mods/ ({} total, {} active plugins)",
+                    self.mod_entries.len(),
+                    enabled_cnt
+                ))
+                .size(16.0)
+                .color(pal.text),
+            );
+            ui.add_space(6.0);
+            if self.mod_entries.is_empty() {
+                ui.label(
+                    RichText::new("No mods installed yet. Install Menyoo DX12 or Kerosene above, or drop .asi / .dll plugins into mods/.")
+                        .size(13.0)
+                        .color(pal.muted),
+                );
+            } else {
+                let items = self.mod_entries.clone();
+                let mut need_refresh = false;
+                for (i, item) in items.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                        ui.painter().circle_filled(r.center(), 4.5, if item.enabled { pal.success } else { pal.muted });
+                        ui.label(RichText::new(&item.name).size(13.5).color(if item.enabled { pal.text } else { pal.muted }));
+                        ui.label(
+                            RichText::new(format!("{}  •  {}", item.kind, mods::fmt_size(item.size_bytes)))
+                                .size(12.0)
+                                .color(pal.muted),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Delete").on_hover_text("Permanently remove this mod file or folder.").clicked() {
+                                match mods::delete_mod(item) {
+                                    Ok(msg) => {
+                                        self.mod_status = msg.clone();
+                                        backend::push_log(&self.log_tx, LogKind::Info, msg);
+                                        need_refresh = true;
+                                    }
+                                    Err(e) => self.mod_status = e,
+                                }
+                            }
+                            if !item.is_dir {
+                                let lbl = if item.enabled { "Disable" } else { "Enable" };
+                                if choice(ui, lbl, item.enabled, pal).clicked() {
+                                    match mods::toggle_mod(item) {
+                                        Ok(msg) => {
+                                            self.mod_status = msg.clone();
+                                            backend::push_log(&self.log_tx, LogKind::Info, msg);
+                                            need_refresh = true;
+                                        }
+                                        Err(e) => self.mod_status = e,
+                                    }
+                                }
+                            }
+                        });
+                    });
+                    if i + 1 < items.len() {
+                        ui.add_space(4.0);
+                    }
+                }
+                if need_refresh {
+                    self.refresh_mods();
+                }
+            }
+        });
+        if changed_cfg {
             self.config.save();
         }
     }
@@ -2218,16 +2809,48 @@ impl LauncherApp {
                         .join("\n");
                     ui.ctx().copy_text(text);
                 }
-                for (k, l) in [(Some(LogKind::Error), "Errors"), (Some(LogKind::Game), "Game"), (Some(LogKind::Setup), "Setup"), (None, "All")] {
+                let err_cnt = self.logs.iter().filter(|e| e.kind == LogKind::Error).count();
+                let err_lbl = if err_cnt > 0 { format!("Errors ({err_cnt})") } else { "Errors".to_string() };
+                for (k, l) in [
+                    (Some(LogKind::Error), err_lbl.as_str()),
+                    (Some(LogKind::Game), "Game"),
+                    (Some(LogKind::Setup), "Setup"),
+                    (None, "All"),
+                ] {
                     if choice(ui, l, self.log_filter == k, pal).clicked() {
                         self.log_filter = k;
                     }
                 }
             });
         });
+        if !self.telemetry.samples.is_empty() {
+            ui.add_space(6.0);
+            card().fill(pal.card).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Live Telemetry").size(13.5).color(pal.text));
+                    if let Some(cur) = self.telemetry.current() {
+                        ui.label(
+                            RichText::new(format!(
+                                "Now {:.0} fps ({:.1} ms)  •  Avg {:.1} fps  •  1% Low {:.1} fps",
+                                cur.fps,
+                                cur.ms,
+                                self.telemetry.avg_fps(),
+                                self.telemetry.one_percent_low()
+                            ))
+                            .size(12.5)
+                            .color(pal.accent_b),
+                        );
+                    }
+                });
+                ui.add_space(4.0);
+                telemetry_sparkline(ui, &self.telemetry, pal);
+            });
+        }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.add(egui::TextEdit::singleline(&mut self.log_search).hint_text("Search logs...").desired_width(320.0));
+            ui.checkbox(&mut self.log_auto_scroll, "Auto-scroll");
             let stalls = self.config.install_dir.join("data").join("stalls.log");
             if stalls.is_file() && pill(ui, "Open stalls.log", false, pal).clicked() {
                 let _ = open::that(stalls);
@@ -2243,7 +2866,7 @@ impl LauncherApp {
             .collect();
         Frame::new().fill(pal.card).corner_radius(CornerRadius::same(18)).inner_margin(Margin::same(14)).show(ui, |ui| {
             ScrollArea::vertical()
-                .stick_to_bottom(true)
+                .stick_to_bottom(self.log_auto_scroll)
                 .auto_shrink([false, false])
                 .show_rows(ui, 16.0, filtered.len(), |ui, range| {
                     for e in &filtered[range] {
@@ -2369,7 +2992,7 @@ impl LauncherApp {
                             ui.horizontal(|ui| {
                                 egui::ComboBox::from_id_salt("theme_wp_combo")
                                     .selected_text(self.config.theme.wallpaper_preset.label())
-                                    .width(180.0)
+                                    .width(195.0)
                                     .show_ui(ui, |ui| {
                                         for wp in WallpaperPreset::ALL {
                                             if ui.selectable_label(self.config.theme.wallpaper_preset == wp, wp.label()).clicked() {
@@ -2378,6 +3001,13 @@ impl LauncherApp {
                                             }
                                         }
                                     });
+                                if pill(ui, "Next", false, pal)
+                                    .on_hover_text("Cycle through all 18 built-in Rockstar wallpapers.")
+                                    .clicked()
+                                {
+                                    self.config.theme.wallpaper_preset = self.config.theme.wallpaper_preset.next_builtin();
+                                    changed = true;
+                                }
                                 if self.config.theme.wallpaper_preset == WallpaperPreset::Custom
                                     && pill(ui, "Choose Image...", false, pal).clicked()
                                     && let Some(p) = rfd::FileDialog::new()
@@ -2399,16 +3029,67 @@ impl LauncherApp {
                 ui.separator();
                 ui.add_space(10.0);
 
-                // --- 2. Dynamic Material You (Monet) / Accent Theme ---
-                ui.horizontal(|ui| {
-                    changed |= toggle_switch(ui, &mut self.config.theme.monet_enabled, animated, pal);
-                    ui.label(RichText::new("Dynamic Material You (Monet)").size(14.0).color(pal.text))
-                        .on_hover_text("Automatically matches launcher accent colors to your wallpaper.");
-                    ui.label(RichText::new("(auto-extracts colors from any wallpaper)").size(12.0).color(pal.muted));
+                // --- 2. Color Theme Source (Color Theme / Custom Color / Material You) ---
+                let monet_available = !self.config.theme.oled && self.config.theme.wallpaper;
+                let is_custom = self.config.theme.custom_accent;
+                let is_monet = !is_custom && monet_available && self.config.theme.monet_enabled;
+                let is_preset = !is_custom && !is_monet;
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Color source").size(14.0).color(pal.muted));
+                    if choice(ui, "Color Theme", is_preset, pal)
+                        .on_hover_text("Pick any of the 22 curated color themes — works with wallpapers and OLED Black.")
+                        .clicked()
+                    {
+                        self.config.theme.monet_enabled = false;
+                        self.config.theme.custom_accent = false;
+                        changed = true;
+                    }
+                    if choice(ui, "Custom Color", is_custom, pal)
+                        .on_hover_text("Pick any custom RGB / hex primary and secondary accent colors.")
+                        .clicked()
+                    {
+                        if !self.config.theme.custom_accent {
+                            self.config.theme.custom_accent_primary = [pal.accent_a.r(), pal.accent_a.g(), pal.accent_a.b()];
+                            self.config.theme.custom_accent_secondary = [pal.accent_b.r(), pal.accent_b.g(), pal.accent_b.b()];
+                        }
+                        self.config.theme.custom_accent = true;
+                        self.config.theme.monet_enabled = false;
+                        changed = true;
+                    }
+                    if monet_available
+                        && choice(ui, "Material You (Auto)", is_monet, pal)
+                            .on_hover_text("Automatically extract accent colors from the active wallpaper.")
+                            .clicked()
+                    {
+                        self.config.theme.monet_enabled = true;
+                        self.config.theme.custom_accent = false;
+                        changed = true;
+                    }
                 });
-                ui.add_space(8.0);
+                ui.add_space(10.0);
+
                 egui::Grid::new("color_grid").num_columns(4).spacing([16.0, 10.0]).show(ui, |ui| {
-                    if self.config.theme.monet_enabled {
+                    if is_custom {
+                        ui.label(RichText::new("Primary accent").color(pal.muted));
+                        ui.horizontal(|ui| {
+                            if ui.color_edit_button_srgb(&mut self.config.theme.custom_accent_primary).changed() {
+                                changed = true;
+                            }
+                            let [r, g, b] = self.config.theme.custom_accent_primary;
+                            ui.label(RichText::new(format!("#{r:02X}{g:02X}{b:02X}")).monospace().size(12.0).color(pal.muted));
+                        });
+                        ui.label(RichText::new("Secondary accent").color(pal.muted));
+                        ui.horizontal(|ui| {
+                            if ui.color_edit_button_srgb(&mut self.config.theme.custom_accent_secondary).changed() {
+                                changed = true;
+                            }
+                            let [r, g, b] = self.config.theme.custom_accent_secondary;
+                            ui.label(RichText::new(format!("#{r:02X}{g:02X}{b:02X}")).monospace().size(12.0).color(pal.muted));
+                            let (sr, _) = ui.allocate_exact_size(Vec2::new(42.0, 16.0), Sense::hover());
+                            gradient_h(ui.painter(), sr, pal.accent_a, pal.accent_b);
+                        });
+                    } else if is_monet {
                         ui.label(RichText::new("Material You flavor").color(pal.muted));
                         egui::ComboBox::from_id_salt("monet_flavor_combo")
                             .selected_text(self.config.theme.monet_flavor.label())
@@ -2536,9 +3217,22 @@ impl LauncherApp {
                 });
                 ui.add_space(4.0);
                 changed |= ui.checkbox(&mut self.config.auto_update, "Auto update runtime when the launcher opens").changed();
+                changed |= ui
+                    .checkbox(&mut self.config.minimize_on_play, "Minimize & rest launcher during gameplay (0% CPU/GPU)")
+                    .on_hover_text("Automatically minimizes the launcher when Play starts and restores it when the game exits.")
+                    .changed();
                 ui.add_space(6.0);
                 let cache_mb = self.cached_cache_mb;
                 ui.horizontal_wrapped(|ui| {
+                    if pill(ui, "Repair install", true, pal)
+                        .on_hover_text("Repairs nested bin layout, verifies shaders, cleans temp files, and reapplies NVIDIA profile. Never touches saves.")
+                        .clicked()
+                    {
+                        let cfg = self.config.clone();
+                        let tx = self.log_tx.clone();
+                        std::thread::spawn(move || backend::repair_install(cfg, tx));
+                        self.tab = Tab::Logs;
+                    }
                     if pill(ui, &format!("Clear all caches ({cache_mb} MB)"), false, pal)
                         .on_hover_text("Delete shader, pipeline, and driver caches to fix visual glitches.")
                         .clicked()
@@ -2547,13 +3241,33 @@ impl LauncherApp {
                         self.refresh_cache_buckets();
                     }
                     if pill(ui, "Apply NVIDIA profile", false, pal)
-                        .on_hover_text("Applies recommended NVIDIA driver settings for Infinite.")
+                        .on_hover_text("Applies recommended NVIDIA driver settings (1 GiB shader heap + 10 GB DXCache cap).")
                         .clicked()
                     {
                         let cfg = self.config.clone();
                         let tx = self.log_tx.clone();
                         std::thread::spawn(move || backend::run_nvprofile(cfg, tx));
                         self.tab = Tab::Logs;
+                    }
+                    if pill(ui, "Create Desktop Shortcut", false, pal)
+                        .on_hover_text("Creates a 1-click Play shortcut on your desktop (--play --exit-on-close).")
+                        .clicked()
+                    {
+                        match backend::create_desktop_shortcut(&self.config) {
+                            Ok(p) => {
+                                self.shortcut_status = format!("Shortcut created: {}", p.display());
+                                backend::push_log(&self.log_tx, LogKind::Info, self.shortcut_status.clone());
+                            }
+                            Err(e) => self.shortcut_status = e,
+                        }
+                    }
+                    if pill(ui, "Copy Steam Command", false, pal)
+                        .on_hover_text("Copies direct-launch command for Steam's 'Add a Non-Steam Game' or desktop launchers.")
+                        .clicked()
+                    {
+                        let cmd = backend::shortcut_command(&self.config);
+                        ui.ctx().copy_text(cmd);
+                        self.shortcut_status = "Copied direct-launch command to clipboard.".to_string();
                     }
                     if pill(ui, "Open game log", false, pal).on_hover_text("Open the game logs folder.").clicked() {
                         let _ = open::that(self.config.install_dir.join("logs"));
@@ -2564,6 +3278,10 @@ impl LauncherApp {
                         let _ = open::that(d);
                     }
                 });
+                if !self.shortcut_status.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(&self.shortcut_status).size(12.0).color(pal.success));
+                }
                 ui.add_space(8.0);
                 ui.label(RichText::new("Interactive cache visualizer (click any bucket to clear)").size(13.5).color(pal.muted));
                 let buckets = self.cached_buckets.clone();
@@ -2621,6 +3339,20 @@ impl LauncherApp {
                         ui.end_row();
                         ui.label("Reflex").on_hover_text("Disables Reflex under Wine to prevent ~45ms Vulkan sync stalls.");
                         changed |= ui.checkbox(&mut self.config.linux.disable_reflex, "Off under Wine (avoids latency stalls)").changed();
+                        ui.end_row();
+                        ui.label("DXIL Loop Shape").on_hover_text("Structurizes multi-exit DXIL loops for vkd3d-proton dxil-spirv stability (LARP_LOOP_SHAPE).");
+                        let ls_lbl = AUTO_ON_OFF.iter().find(|(k, _)| *k == self.config.linux.loop_shape).map_or("Auto", |(_, l)| *l);
+                        egui::ComboBox::from_id_salt("lin_loop_shape")
+                            .selected_text(ls_lbl)
+                            .width(180.0)
+                            .show_ui(ui, |ui| {
+                                for (k, l) in AUTO_ON_OFF {
+                                    if ui.selectable_label(self.config.linux.loop_shape == k, l).clicked() {
+                                        self.config.linux.loop_shape = k.to_string();
+                                        changed = true;
+                                    }
+                                }
+                            });
                         ui.end_row();
                     });
                     ui.add_space(8.0);
@@ -2681,6 +3413,7 @@ impl eframe::App for LauncherApp {
         while let Ok(snap) = self.disk_rx.try_recv() {
             self.cached_game_found = snap.game_found;
             self.cached_installed = snap.installed;
+            self.cached_shaders_ok = snap.shaders_ok;
             self.cached_version = snap.version;
             self.cached_upscalers = snap.upscalers;
             if let Some(buckets) = snap.buckets {
@@ -2703,6 +3436,35 @@ impl eframe::App for LauncherApp {
             self.refresh_disk_state();
         }
         self.was_installing = now_installing;
+        let now_mod_busy = self.mod_busy.load(Ordering::Acquire);
+        if self.was_mod_busy && !now_mod_busy {
+            self.refresh_mods();
+            if self.mod_status.starts_with("Downloading ") {
+                self.mod_status = "Mod operation finished (see Logs for details).".to_string();
+            }
+        }
+        self.was_mod_busy = now_mod_busy;
+        if self.pending_auto_play && self.cached_installed && self.cached_game_found && !self.is_running() {
+            self.pending_auto_play = false;
+            self.start_game();
+            self.tab = Tab::Logs;
+        }
+        // Keyboard navigation shortcuts (Kelvaroq-style ergonomics)
+        ctx.input(|i| {
+            if i.modifiers.command {
+                if i.key_pressed(egui::Key::Num1) { self.tab = Tab::Play; }
+                else if i.key_pressed(egui::Key::Num2) { self.tab = Tab::Setup; }
+                else if i.key_pressed(egui::Key::Num3) { self.tab = Tab::Graphics; }
+                else if i.key_pressed(egui::Key::Num4) { self.tab = Tab::Mods; }
+                else if i.key_pressed(egui::Key::Num5) { self.tab = Tab::Saves; }
+                else if i.key_pressed(egui::Key::Num6) { self.tab = Tab::Controls; }
+                else if i.key_pressed(egui::Key::Num7) { self.tab = Tab::Logs; }
+                else if i.key_pressed(egui::Key::Comma) { self.tab = Tab::Settings; }
+            }
+            if i.key_pressed(egui::Key::Escape) {
+                self.preset_panel_open = false;
+            }
+        });
         let (wp_tex, monet_seed) = self.ensure_wallpaper_texture(ctx);
         let has_wp = wp_tex.is_some();
         let was_running = self.is_running();
@@ -2733,6 +3495,9 @@ impl eframe::App for LauncherApp {
             }
             if self.tab == Tab::Saves {
                 self.refresh_saves();
+            }
+            if self.tab == Tab::Mods {
+                self.refresh_mods();
             }
         }
         let raw = if !animated || self.tab_switched_at < 0.0 {
@@ -2785,6 +3550,7 @@ impl eframe::App for LauncherApp {
                         Tab::Play => self.play_page(ui, &pal),
                         Tab::Setup => self.setup_page(ui, &pal),
                         Tab::Graphics => self.graphics_page(ui, &pal),
+                        Tab::Mods => self.mods_page(ui, &pal),
                         Tab::Saves => self.saves_page(ui, &pal),
                         Tab::Controls => self.controls_page(ui, &pal),
                         Tab::Logs => self.logs_page(ui, &pal),
@@ -2795,9 +3561,17 @@ impl eframe::App for LauncherApp {
 
         if was_running && !self.is_running() {
             self.stats = backend::load_stats();
+            if self.minimized_for_game {
+                self.minimized_for_game = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            }
+            if self.exit_on_close {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
         if self.is_running()
             || now_installing
+            || now_mod_busy
             || self.disk_scan_busy.load(Ordering::Acquire)
             || self.cache_scan_busy.load(Ordering::Acquire)
             || self.launcher_updating.load(Ordering::Acquire)

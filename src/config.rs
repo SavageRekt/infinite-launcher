@@ -20,7 +20,7 @@ pub const RESOLUTIONS: [&str; 12] = [
     "1280x720",
 ];
 pub const FRAME_RATES: [u32; 3] = [30, 40, 60];
-pub const UPSCALERS: [&str; 4] = ["auto", "dlss", "fsr", "off"];
+pub const UPSCALERS: [&str; 5] = ["auto", "dlss", "fsr", "xess", "off"];
 pub const UPSCALER_SCALES: [&str; 6] = [
     "default",
     "native",
@@ -31,6 +31,19 @@ pub const UPSCALER_SCALES: [&str; 6] = [
 ];
 pub const FRAME_GEN_MODES: [&str; 4] = ["off", "2x", "3x", "4x"];
 pub const REFLEX_MODES: [&str; 4] = ["default", "on", "boost", "off"];
+pub const DEFER_LIST_MODES: [(&str, &str); 3] = [
+    ("on", "On (Parallel — Recommended)"),
+    ("auto", "Auto (Adaptive)"),
+    ("off", "Off (Single-thread)"),
+];
+pub const AUTO_ON_OFF: [(&str, &str); 3] = [
+    ("auto", "Auto (Recommended)"),
+    ("on", "Force On"),
+    ("off", "Off"),
+];
+pub const FP_FOV_VALUES: [&str; 10] = [
+    "default", "70", "75", "80", "85", "90", "95", "100", "105", "110",
+];
 pub const TEXTURE_DETAILS: [(&str, &str); 4] = [
     ("default", "Default (Full)"),
     ("0", "Full (0)"),
@@ -109,6 +122,7 @@ pub struct LinuxConfig {
     pub wine_prefix: PathBuf,
     pub vkd3d_config: String,
     pub disable_reflex: bool,
+    pub loop_shape: String,
 }
 
 impl Default for LinuxConfig {
@@ -121,6 +135,7 @@ impl Default for LinuxConfig {
             wine_prefix: default_data_dir().join("winepfx"),
             vkd3d_config: "dxr,dxr11".to_string(),
             disable_reflex: true,
+            loop_shape: "auto".to_string(),
         }
     }
 }
@@ -139,6 +154,9 @@ pub struct AppConfig {
     pub upscaler_scale: String,
     pub dlss_preset: String,
     pub dlss_reactive: bool,
+    pub dlss_rr: bool,
+    pub hdr: bool,
+    pub first_person_fov: String,
     pub frame_generation: String,
     pub reflex: String,
     pub texture_detail: String,
@@ -146,6 +164,14 @@ pub struct AppConfig {
     pub card_budget_mb: String,
     pub heap_ahead: bool,
     pub descriptor_stripes: u8,
+    pub defer_lists: String,
+    pub async_compute: bool,
+    pub submit_ahead: String,
+    pub hybrid_mem: String,
+    pub async_alloc_reset: bool,
+    pub driver_bg_low: bool,
+    pub minimize_on_play: bool,
+    pub mods_enabled: bool,
     pub licenses: Licenses,
     pub intro: bool,
     pub mouse_keyboard: bool,
@@ -214,6 +240,9 @@ impl Default for AppConfig {
             upscaler_scale: "default".to_string(),
             dlss_preset: "default".to_string(),
             dlss_reactive: false,
+            dlss_rr: false,
+            hdr: false,
+            first_person_fov: "default".to_string(),
             frame_generation: "off".to_string(),
             reflex: "default".to_string(),
             texture_detail: "default".to_string(),
@@ -221,6 +250,14 @@ impl Default for AppConfig {
             card_budget_mb: "default".to_string(),
             heap_ahead: true,
             descriptor_stripes: 1,
+            defer_lists: "on".to_string(),
+            async_compute: true,
+            submit_ahead: "auto".to_string(),
+            hybrid_mem: "auto".to_string(),
+            async_alloc_reset: true,
+            driver_bg_low: true,
+            minimize_on_play: true,
+            mods_enabled: true,
             licenses: Licenses::All,
             intro: false,
             mouse_keyboard: true,
@@ -237,6 +274,7 @@ impl Default for AppConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PerfPreset {
+    Native4k60,
     FourKQuality,
     FourKPerformance,
     Ultrawide1440,
@@ -246,7 +284,8 @@ pub enum PerfPreset {
 }
 
 impl PerfPreset {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
+        Self::Native4k60,
         Self::FourKQuality,
         Self::FourKPerformance,
         Self::Ultrawide1440,
@@ -257,6 +296,7 @@ impl PerfPreset {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Native4k60 => "Native 4K 60fps (No DLSS / FG)",
             Self::FourKQuality => "4K Quality",
             Self::FourKPerformance => "4K Performance",
             Self::Ultrawide1440 => "Ultrawide 1440p",
@@ -273,8 +313,22 @@ impl AppConfig {
         self.frame_rate = 60;
         self.heap_ahead = true;
         self.descriptor_stripes = 1;
+        self.defer_lists = "on".into();
+        self.async_compute = true;
+        self.submit_ahead = "auto".into();
+        self.hybrid_mem = "auto".into();
+        self.async_alloc_reset = true;
         self.card_budget_mb = "default".into();
         match preset {
+            PerfPreset::Native4k60 => {
+                self.resolution = "3840x2160".into();
+                self.upscaler = "off".into();
+                self.upscaler_scale = "native".into();
+                self.frame_generation = "off".into();
+                self.reflex = "boost".into();
+                self.texture_detail = "default".into();
+                self.stream_budget = "default".into();
+            }
             PerfPreset::FourKQuality => {
                 self.resolution = "3840x2160".into();
                 self.upscaler = "auto".into();
@@ -451,6 +505,13 @@ impl AppConfig {
 
     pub fn installed(&self) -> bool {
         self.larp_exe().exists()
+    }
+
+    pub fn shader_replace_present(&self) -> bool {
+        let dir = self.install_dir.join("bin").join("shader-replace");
+        std::fs::read_dir(dir)
+            .ok()
+            .is_some_and(|mut rd| rd.any(|e| e.ok().is_some_and(|f| f.path().extension().is_some_and(|x| x == "dxil"))))
     }
 
     pub fn installed_version(&self) -> Option<String> {

@@ -416,8 +416,14 @@ pub fn fetch_releases(repo: &str, token: Option<&str>) -> Result<Vec<ReleaseInfo
         .map_err(|e| format!("Release parse failed: {e}"))
 }
 
-fn download(url: &str, dest: &Path, token: Option<&str>, octet_stream: bool, tx: &Sender<LogEntry>) -> Result<(), String> {
-    stream_download(url, dest, token, octet_stream, None, false, tx)
+pub fn download_verified(
+    url: &str,
+    dest: &Path,
+    token: Option<&str>,
+    expected_sha256: Option<&str>,
+    tx: &Sender<LogEntry>,
+) -> Result<(), String> {
+    stream_download(url, dest, token, false, expected_sha256, false, tx)
 }
 
 fn extract(zip_path: &Path, dest: &Path) -> Result<(), String> {
@@ -518,8 +524,12 @@ pub fn default_bindings() -> &'static str {
     include_str!("../assets/bindings.ini")
 }
 
-/// Downloads the newest release into the install folder.
+/// Downloads a specific release (or the newest when `tag` is `None`) into the install folder.
 pub fn install_latest(cfg: AppConfig, tx: Sender<LogEntry>, busy: Arc<AtomicBool>) {
+    install_release(cfg, None, tx, busy);
+}
+
+pub fn install_release(cfg: AppConfig, tag: Option<String>, tx: Sender<LogEntry>, busy: Arc<AtomicBool>) {
     if busy.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -531,7 +541,10 @@ pub fn install_latest(cfg: AppConfig, tx: Sender<LogEntry>, busy: Arc<AtomicBool
     }
     let _guard = Guard(busy);
 
-    push_log(&tx, LogKind::Setup, "Looking up the latest release...");
+    match &tag {
+        Some(t) => push_log(&tx, LogKind::Setup, format!("Looking up release {t}...")),
+        None => push_log(&tx, LogKind::Setup, "Looking up the latest release..."),
+    }
     let token = resolve_token(&cfg.github_token);
     let releases = match fetch_releases(&cfg.release_repo, token.as_deref()) {
         Ok(r) => r,
@@ -544,7 +557,16 @@ pub fn install_latest(cfg: AppConfig, tx: Sender<LogEntry>, busy: Arc<AtomicBool
             return;
         }
     };
-    let Some((rel, asset)) = releases.iter().find_map(|r| r.assets.iter().find(|a| a.name.ends_with(".zip")).map(|a| (r, a))) else {
+    let found = match &tag {
+        Some(want) => releases
+            .iter()
+            .find(|r| r.tag_name == *want)
+            .and_then(|r| r.assets.iter().find(|a| a.name.ends_with(".zip")).map(|a| (r, a))),
+        None => releases
+            .iter()
+            .find_map(|r| r.assets.iter().find(|a| a.name.ends_with(".zip")).map(|a| (r, a))),
+    };
+    let Some((rel, asset)) = found else {
         return push_log(&tx, LogKind::Error, "No release with a .zip package was found.");
     };
     let zip_path = cfg.install_dir.join(&asset.name);
@@ -553,7 +575,7 @@ pub fn install_latest(cfg: AppConfig, tx: Sender<LogEntry>, busy: Arc<AtomicBool
     } else {
         (asset.browser_download_url.as_str(), false)
     };
-    if let Err(e) = download(dl_url, &zip_path, token.as_deref(), octet, &tx) {
+    if let Err(e) = stream_download(dl_url, &zip_path, token.as_deref(), octet, asset.sha256(), false, &tx) {
         return push_log(&tx, LogKind::Error, e);
     }
     let bin = cfg.install_dir.join("bin");
@@ -695,6 +717,15 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig) {
         cmd.env("LARP_DLSS_PRESET", &cfg.dlss_preset);
     }
     cmd.env("LARP_DLSS_REACTIVE", if cfg.dlss_reactive { "1" } else { "0" });
+    if cfg.dlss_rr {
+        cmd.env("LARP_DLSS_RR", "1");
+    }
+    if cfg.hdr {
+        cmd.env("LARP_HDR", "1");
+    }
+    if cfg.first_person_fov != "default" && !cfg.first_person_fov.trim().is_empty() {
+        cmd.env("LARP_FP_FOV", cfg.first_person_fov.trim());
+    }
     if cfg.frame_generation != "off" {
         cmd.env("LARP_FRAME_GENERATION", &cfg.frame_generation);
     }
@@ -706,6 +737,46 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig) {
     }
     cmd.env("LARP_HEAP_AHEAD", if cfg.heap_ahead { "1" } else { "0" });
     cmd.env("LARP_DESCRIPTOR_STRIPES", cfg.descriptor_stripes.to_string());
+    // Infinite v1.0.0 + Kelvaroq-inspired performance switches
+    match cfg.defer_lists.as_str() {
+        "off" => {
+            cmd.env("LARP_DEFER_LISTS", "0");
+        }
+        "auto" => {
+            cmd.env("LARP_DEFER_LISTS", "auto");
+        }
+        _ => {
+            cmd.env("LARP_DEFER_LISTS", "1");
+        }
+    }
+    cmd.env("LARP_ASYNC_COMPUTE", if cfg.async_compute { "1" } else { "0" });
+    match cfg.submit_ahead.as_str() {
+        "on" => {
+            cmd.env("LARP_SUBMIT_AHEAD", "1");
+        }
+        "off" => {
+            cmd.env("LARP_SUBMIT_AHEAD", "0");
+        }
+        _ => {}
+    }
+    match cfg.hybrid_mem.as_str() {
+        "on" => {
+            cmd.env("LARP_HYBRID_MEM", "1");
+        }
+        "off" => {
+            cmd.env("LARP_HYBRID_MEM", "0");
+        }
+        _ => {}
+    }
+    cmd.env("LARP_ASYNC_ALLOC_RESET", if cfg.async_alloc_reset { "1" } else { "0" });
+    cmd.env("LARP_DRIVER_BG_LOW", if cfg.driver_bg_low { "1" } else { "0" });
+    // Mods & mod menus (`MenyooDX12.dll`, `Kerosene.asi`, `ViceHook.dll`, custom `.asi`/`.dll`)
+    let mods_folder = crate::mods::mods_dir(root);
+    if !cfg.mods_enabled {
+        cmd.env("LARP_NO_MODS", "1");
+    } else if mods_folder.exists() {
+        cmd.env("LARP_MODS_DIR", to_wine_path(&mods_folder));
+    }
     let bin = root.join("bin");
     let shader_replace = bin.join("shader-replace");
     if shader_replace.exists() {
@@ -713,6 +784,7 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig) {
     }
     cmd.env("LARP_DLSS_PATH", to_wine_path(&bin.join("dlss")));
     cmd.env("LARP_FSR_PATH", to_wine_path(&bin.join("fsr")));
+    cmd.env("LARP_XESS_PATH", to_wine_path(&bin.join("xess")));
     cmd.env("LARP_STREAMLINE_DIR", to_wine_path(&bin.join("streamline")));
     let owned = cfg.licenses.owned_ids();
     if !owned.is_empty() {
@@ -736,6 +808,15 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig) {
         cmd.env("VKD3D_SHADER_CACHE_PATH", cache.join("vkd3d_cache"));
         if cfg.linux.disable_reflex {
             cmd.env("LARP_REFLEX", "off");
+        }
+        match cfg.linux.loop_shape.as_str() {
+            "on" => {
+                cmd.env("LARP_LOOP_SHAPE", "1");
+            }
+            "off" => {
+                cmd.env("LARP_LOOP_SHAPE", "0");
+            }
+            _ => {}
         }
         if let Some(files) = proton_files_dir(&cfg.linux.wine_binary) {
             let dll_dirs = [
@@ -995,7 +1076,183 @@ pub fn stop_game(running: &RunningChild, tx: &Sender<LogEntry>) {
     let mut slot = running.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(c) = slot.as_mut() {
         let _ = c.kill();
-        push_log(tx, LogKind::Info, "Stopping the game.");
+        push_log(tx, LogKind::Info, "Stopping the running task.");
+    }
+}
+
+/// Runs `larp.exe prepare-shaders <game_exe>` to pre-warm the shader cache ahead of play (Kelvaroq-style Warm-Up).
+pub fn prepare_shaders(cfg: AppConfig, running: RunningChild, tx: Sender<LogEntry>) {
+    let exe = cfg.larp_exe();
+    if !exe.exists() {
+        return push_log(&tx, LogKind::Error, "Compatibility layer is not installed yet.");
+    }
+    if !cfg.game_found() {
+        return push_log(&tx, LogKind::Error, "No game executable found in the selected game folder; set it in Setup.");
+    }
+    prepare_wine_prefix(&cfg, &tx);
+
+    let mut args = vec!["prepare-shaders".to_string(), to_wine_path(&cfg.game_exe())];
+    if cfg.profile == Profile::S {
+        args.extend(["--console".to_string(), "series-s".to_string()]);
+    }
+    let mut cmd = if cfg!(target_os = "linux") {
+        let mut c = Command::new(&cfg.linux.wine_binary);
+        c.arg(&exe);
+        c
+    } else {
+        let mut c = Command::new(&exe);
+        apply_no_window(&mut c);
+        c
+    };
+    cmd.current_dir(&cfg.install_dir).args(&args);
+    apply_env(&mut cmd, &cfg);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    push_log(&tx, LogKind::Setup, format!("Starting shader warm-up ({})...", cfg.profile.label()));
+    let started = Instant::now();
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return push_log(&tx, LogKind::Error, format!("Could not start shader warm-up: {e}")),
+    };
+    let out = child.stdout.take();
+    let err = child.stderr.take();
+    *running.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+
+    let pipe = |r: Option<Box<dyn Read + Send>>, tx: Sender<LogEntry>| {
+        std::thread::spawn(move || {
+            if let Some(r) = r {
+                let mut reader = BufReader::new(r);
+                let mut buf = Vec::with_capacity(256);
+                loop {
+                    buf.clear();
+                    match reader.read_until(b'\n', &mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let line = String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']).to_string();
+                            if !line.is_empty() {
+                                push_log(&tx, LogKind::Setup, line);
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    };
+    let h1 = pipe(out.map(|o| Box::new(o) as Box<dyn Read + Send>), tx.clone());
+    let h2 = pipe(err.map(|e| Box::new(e) as Box<dyn Read + Send>), tx.clone());
+
+    let mut exit_ok = false;
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let mut slot = running.lock().unwrap_or_else(|e| e.into_inner());
+        match slot.as_mut().map(Child::try_wait) {
+            Some(Ok(None)) => {}
+            Some(Ok(Some(st))) => {
+                exit_ok = st.success();
+                *slot = None;
+                break;
+            }
+            _ => {
+                *slot = None;
+                break;
+            }
+        }
+    }
+    let _ = h1.join();
+    let _ = h2.join();
+    let secs = started.elapsed().as_secs();
+    if exit_ok {
+        push_log(&tx, LogKind::Info, format!("Shader warm-up finished in {}m {}s.", secs / 60, secs % 60));
+    } else {
+        push_log(&tx, LogKind::Setup, format!("Shader warm-up stopped after {}m {}s.", secs / 60, secs % 60));
+    }
+}
+
+/// Kelvaroq-style 1-click Repair: fixes nested bin layout, removes stale temp files,
+/// verifies shader replacements, and reapplies the NVIDIA driver profile on Windows (never touches saves).
+pub fn repair_install(cfg: AppConfig, tx: Sender<LogEntry>) {
+    push_log(&tx, LogKind::Setup, "Running Infinite Repair (saves are never touched)...");
+    if repair_nested_bin(&cfg.install_dir) {
+        push_log(&tx, LogKind::Setup, "Repaired nested bin/bin/ layout.");
+    }
+    // Remove leftover temporary download files (`.part`, `.tmp_*`).
+    let mut cleaned = 0usize;
+    for dir in [cfg.install_dir.clone(), cfg.install_dir.join("bin"), crate::mods::mods_dir(&cfg.install_dir)] {
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if (name.ends_with(".part") || name.starts_with(".tmp_")) && std::fs::remove_file(&p).is_ok() {
+                    cleaned += 1;
+                }
+            }
+        }
+    }
+    if cleaned > 0 {
+        push_log(&tx, LogKind::Setup, format!("Cleaned {cleaned} stale temporary file(s)."));
+    }
+    if !cfg.larp_exe().exists() {
+        push_log(&tx, LogKind::Error, "Runtime missing: bin/larp.exe not found. Reinstall from Setup.");
+    } else if !cfg.shader_replace_present() {
+        push_log(&tx, LogKind::Error, "Missing compiled shaders in bin/shader-replace/. Reinstall runtime from Setup.");
+    } else {
+        push_log(&tx, LogKind::Info, "Verified bin/larp.exe and compiled shader-replace/ directory.");
+    }
+    write_options(&cfg);
+    if cfg!(target_os = "windows") && cfg.larp_exe().exists() {
+        run_nvprofile(cfg, tx.clone());
+    }
+    push_log(&tx, LogKind::Info, "Repair check complete.");
+}
+
+/// Builds a direct-launch command suitable for Steam ("Add a Non-Steam Game") or desktop shortcuts.
+pub fn shortcut_command(cfg: &AppConfig) -> String {
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "infinite-launcher".to_string());
+    let prof = match cfg.profile {
+        Profile::X => "x",
+        Profile::S => "s",
+    };
+    format!("\"{exe}\" --play --profile {prof} --exit-on-close")
+}
+
+/// Creates a desktop shortcut (.cmd on Windows, .desktop on Linux) for 1-click direct launch.
+pub fn create_desktop_shortcut(cfg: &AppConfig) -> Result<PathBuf, String> {
+    let user_dirs = directories::UserDirs::new().ok_or_else(|| "Could not locate user directories.".to_string())?;
+    let desktop = user_dirs
+        .desktop_dir()
+        .ok_or_else(|| "Desktop folder not found.".to_string())?;
+    let _ = std::fs::create_dir_all(desktop);
+    let exe = std::env::current_exe().map_err(|e| format!("Current exe path failed: {e}"))?;
+    let prof = match cfg.profile {
+        Profile::X => "x",
+        Profile::S => "s",
+    };
+    #[cfg(target_os = "windows")]
+    {
+        let dest = desktop.join("Play Infinite.cmd");
+        let body = format!(
+            "@echo off\r\nstart \"\" \"{}\" --play --profile {prof} --exit-on-close\r\n",
+            exe.display()
+        );
+        std::fs::write(&dest, body).map_err(|e| format!("Write shortcut failed: {e}"))?;
+        Ok(dest)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let dest = desktop.join("infinite-launcher-play.desktop");
+        let body = format!(
+            "[Desktop Entry]\nType=Application\nName=Play Infinite\nComment=Launch directly via Infinite Launcher\nExec=\"{}\" --play --profile {prof} --exit-on-close\nTerminal=false\nCategories=Game;\n",
+            exe.display()
+        );
+        std::fs::write(&dest, body).map_err(|e| format!("Write shortcut failed: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755));
+        }
+        Ok(dest)
     }
 }
 

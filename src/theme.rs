@@ -5,6 +5,20 @@ pub const WP_ROOFTOP: &[u8] = include_bytes!("../assets/wallpapers/rooftop.jpg")
 pub const WP_LOCK_AND_LOAD: &[u8] = include_bytes!("../assets/wallpapers/lock_and_load.jpg");
 pub const WP_ROBBERY: &[u8] = include_bytes!("../assets/wallpapers/robbery.jpg");
 pub const WP_REAL_DIMEZ: &[u8] = include_bytes!("../assets/wallpapers/real_dimez.jpg");
+pub const WP_KEY_ART_1: &[u8] = include_bytes!("../assets/wallpapers/key_art_1.jpg");
+pub const WP_KEY_ART_2: &[u8] = include_bytes!("../assets/wallpapers/key_art_2.jpg");
+pub const WP_VICE_BEACH: &[u8] = include_bytes!("../assets/wallpapers/vice_beach.jpg");
+pub const WP_MOTEL: &[u8] = include_bytes!("../assets/wallpapers/motel.jpg");
+pub const WP_BOOBIE_IKE: &[u8] = include_bytes!("../assets/wallpapers/boobie_ike.jpg");
+pub const WP_DREQUAN_PRIEST: &[u8] = include_bytes!("../assets/wallpapers/drequan_priest.jpg");
+pub const WP_VICE_CITY: &[u8] = include_bytes!("../assets/wallpapers/vice_city.jpg");
+pub const WP_VICE_NIGHTS: &[u8] = include_bytes!("../assets/wallpapers/vice_nights.jpg");
+pub const WP_LEONIDA_KEYS: &[u8] = include_bytes!("../assets/wallpapers/leonida_keys.jpg");
+pub const WP_PORT_GELLHORN: &[u8] = include_bytes!("../assets/wallpapers/port_gellhorn.jpg");
+pub const WP_NEON_CABARET: &[u8] = include_bytes!("../assets/wallpapers/neon_cabaret.jpg");
+pub const WP_MOUNT_KALAGA: &[u8] = include_bytes!("../assets/wallpapers/mount_kalaga.jpg");
+pub const WP_AMBROSIA: &[u8] = include_bytes!("../assets/wallpapers/ambrosia.jpg");
+pub const WP_GRASSRIVERS: &[u8] = include_bytes!("../assets/wallpapers/grassrivers.jpg");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AccentPreset {
@@ -119,24 +133,92 @@ pub enum WallpaperPreset {
     LockAndLoad,
     Robbery,
     RealDimez,
+    KeyArt1,
+    KeyArt2,
+    ViceBeach,
+    Motel,
+    BoobieIke,
+    DreQuanPriest,
+    ViceCity,
+    ViceNights,
+    LeonidaKeys,
+    PortGellhorn,
+    NeonCabaret,
+    MountKalaga,
+    Ambrosia,
+    Grassrivers,
     Custom,
 }
 
 impl WallpaperPreset {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 19] = [
         Self::Rooftop,
+        Self::KeyArt1,
+        Self::KeyArt2,
+        Self::ViceBeach,
+        Self::Motel,
         Self::LockAndLoad,
         Self::Robbery,
         Self::RealDimez,
+        Self::BoobieIke,
+        Self::DreQuanPriest,
+        Self::ViceCity,
+        Self::ViceNights,
+        Self::LeonidaKeys,
+        Self::PortGellhorn,
+        Self::NeonCabaret,
+        Self::MountKalaga,
+        Self::Ambrosia,
+        Self::Grassrivers,
         Self::Custom,
     ];
+
+    pub const BUILTIN: [Self; 18] = [
+        Self::Rooftop,
+        Self::KeyArt1,
+        Self::KeyArt2,
+        Self::ViceBeach,
+        Self::Motel,
+        Self::LockAndLoad,
+        Self::Robbery,
+        Self::RealDimez,
+        Self::BoobieIke,
+        Self::DreQuanPriest,
+        Self::ViceCity,
+        Self::ViceNights,
+        Self::LeonidaKeys,
+        Self::PortGellhorn,
+        Self::NeonCabaret,
+        Self::MountKalaga,
+        Self::Ambrosia,
+        Self::Grassrivers,
+    ];
+
+    pub fn next_builtin(self) -> Self {
+        let idx = Self::BUILTIN.iter().position(|&p| p == self).map(|i| (i + 1) % Self::BUILTIN.len()).unwrap_or(0);
+        Self::BUILTIN[idx]
+    }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Rooftop => "Rooftop Sunset",
+            Self::KeyArt1 => "Vice Key Art",
+            Self::KeyArt2 => "Harbor Action",
+            Self::ViceBeach => "Vice Beach",
+            Self::Motel => "Motel Dusk",
             Self::LockAndLoad => "Lock & Load",
             Self::Robbery => "Night Heist",
             Self::RealDimez => "Real Dimez",
+            Self::BoobieIke => "Club Neon",
+            Self::DreQuanPriest => "Jack of Hearts",
+            Self::ViceCity => "Vice City Sign",
+            Self::ViceNights => "Vice City Nights",
+            Self::LeonidaKeys => "Leonida Keys",
+            Self::PortGellhorn => "Starlet Motel",
+            Self::NeonCabaret => "Port Gellhorn Neon",
+            Self::MountKalaga => "Mount Kalaga",
+            Self::Ambrosia => "Ambrosia Golden Hour",
+            Self::Grassrivers => "Grassrivers",
             Self::Custom => "Custom Image...",
         }
     }
@@ -144,9 +226,23 @@ impl WallpaperPreset {
     pub fn embedded_bytes(self) -> Option<&'static [u8]> {
         match self {
             Self::Rooftop => Some(WP_ROOFTOP),
+            Self::KeyArt1 => Some(WP_KEY_ART_1),
+            Self::KeyArt2 => Some(WP_KEY_ART_2),
+            Self::ViceBeach => Some(WP_VICE_BEACH),
+            Self::Motel => Some(WP_MOTEL),
             Self::LockAndLoad => Some(WP_LOCK_AND_LOAD),
             Self::Robbery => Some(WP_ROBBERY),
             Self::RealDimez => Some(WP_REAL_DIMEZ),
+            Self::BoobieIke => Some(WP_BOOBIE_IKE),
+            Self::DreQuanPriest => Some(WP_DREQUAN_PRIEST),
+            Self::ViceCity => Some(WP_VICE_CITY),
+            Self::ViceNights => Some(WP_VICE_NIGHTS),
+            Self::LeonidaKeys => Some(WP_LEONIDA_KEYS),
+            Self::PortGellhorn => Some(WP_PORT_GELLHORN),
+            Self::NeonCabaret => Some(WP_NEON_CABARET),
+            Self::MountKalaga => Some(WP_MOUNT_KALAGA),
+            Self::Ambrosia => Some(WP_AMBROSIA),
+            Self::Grassrivers => Some(WP_GRASSRIVERS),
             Self::Custom => None,
         }
     }
@@ -156,9 +252,23 @@ impl WallpaperPreset {
     pub fn focal_point(self) -> (f32, f32) {
         match self {
             Self::Rooftop => (0.64, 0.36),
+            Self::KeyArt1 => (0.52, 0.34),
+            Self::KeyArt2 => (0.50, 0.35),
+            Self::ViceBeach => (0.66, 0.38),
+            Self::Motel => (0.36, 0.38),
             Self::LockAndLoad => (0.35, 0.38),
             Self::Robbery => (0.60, 0.38),
             Self::RealDimez => (0.50, 0.38),
+            Self::BoobieIke => (0.48, 0.34),
+            Self::DreQuanPriest => (0.52, 0.34),
+            Self::ViceCity => (0.50, 0.50),
+            Self::ViceNights => (0.50, 0.45),
+            Self::LeonidaKeys => (0.50, 0.50),
+            Self::PortGellhorn => (0.32, 0.45),
+            Self::NeonCabaret => (0.55, 0.45),
+            Self::MountKalaga => (0.50, 0.50),
+            Self::Ambrosia => (0.40, 0.45),
+            Self::Grassrivers => (0.50, 0.50),
             Self::Custom => (0.50, 0.38),
         }
     }
@@ -247,6 +357,10 @@ pub struct ThemeSettings {
     /// Toggle Material You / Monet dynamic colors extracted from the active wallpaper.
     pub monet_enabled: bool,
     pub monet_flavor: MonetFlavor,
+    /// Use user-picked primary & secondary RGB accent colors (works in OLED, Dark Glass, and Light).
+    pub custom_accent: bool,
+    pub custom_accent_primary: [u8; 3],
+    pub custom_accent_secondary: [u8; 3],
     /// Toggle UI animations on/off.
     pub animations: bool,
 }
@@ -264,6 +378,9 @@ impl Default for ThemeSettings {
             wallpaper: true,
             monet_enabled: true,
             monet_flavor: MonetFlavor::Expressive,
+            custom_accent: false,
+            custom_accent_primary: [255, 77, 141],
+            custom_accent_secondary: [0, 229, 255],
             animations: true,
         }
     }
@@ -445,15 +562,21 @@ pub fn monet_colors(seed: MonetSeed, flavor: MonetFlavor, dark: bool) -> (Color3
 
 impl Palette {
     pub fn from_settings(s: &ThemeSettings, monet: Option<MonetSeed>) -> Self {
-        let use_monet = s.monet_enabled && monet.is_some();
-        let (accent_a, accent_b, surface_tint) = if let Some(seed) = monet.filter(|_| use_monet) {
+        let use_monet = !s.custom_accent && !s.oled && s.monet_enabled && monet.is_some();
+        let (accent_a, accent_b, surface_tint) = if s.custom_accent {
+            let [r1, g1, b1] = s.custom_accent_primary;
+            let [r2, g2, b2] = s.custom_accent_secondary;
+            let a = Color32::from_rgb(r1, g1, b1);
+            let b = Color32::from_rgb(r2, g2, b2);
+            (a, b, lerp_color(a, b, 0.35))
+        } else if let Some(seed) = monet.filter(|_| use_monet) {
             monet_colors(seed, s.monet_flavor, s.dark_mode)
         } else {
             let (a, b) = s.preset.swatch();
             (a, b, lerp_color(a, b, 0.35))
         };
         let mix = s.gradient_level.mix();
-        let neutral = !use_monet && matches!(s.preset, AccentPreset::Graphite | AccentPreset::Oled);
+        let neutral = !s.custom_accent && !use_monet && matches!(s.preset, AccentPreset::Graphite | AccentPreset::Oled);
         let luminance = |c: Color32| 0.299 * (c.r() as f32) + 0.587 * (c.g() as f32) + 0.114 * (c.b() as f32);
         let glass = s.dark_mode && s.wallpaper && !s.oled;
         // Richer color-only surfaces when wallpaper is off
