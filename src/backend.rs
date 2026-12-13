@@ -703,6 +703,10 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig) {
     }
     cmd.env("LARP_CACHE_DIR", to_wine_path(&cache));
     cmd.env("LARP_DATA_DIR", to_wine_path(&data));
+    if !cfg.game_dir.as_os_str().is_empty() {
+        cmd.env("LARP_GAME_DIR", to_wine_path(&cfg.game_dir));
+    }
+    cmd.env("NO_COLOR", "1");
     cmd.env("LARP_FRAME_RATE", cfg.frame_rate.to_string());
     if cfg.resolution != "default" {
         cmd.env("LARP_RESOLUTION", &cfg.resolution);
@@ -1033,9 +1037,9 @@ pub fn launch_game(cfg: AppConfig, running: RunningChild, tx: Sender<LogEntry>) 
                     match reader.read_until(b'\n', &mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {
-                            let line = String::from_utf8_lossy(&buf)
-                                .trim_end_matches(['\r', '\n'])
-                                .to_string();
+                            let line = strip_ansi(
+                                String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']),
+                            );
                             if let Some(f) = &file {
                                 let _ = writeln!(f.lock().unwrap_or_else(|e| e.into_inner()), "{line}");
                             }
@@ -1080,7 +1084,49 @@ pub fn stop_game(running: &RunningChild, tx: &Sender<LogEntry>) {
     }
 }
 
-/// Runs `larp.exe prepare-shaders <game_exe>` to pre-warm the shader cache ahead of play (Kelvaroq-style Warm-Up).
+/// Strips ANSI CSI/OSC escape sequences (e.g. `\x1b[32m`) from subprocess log output.
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Builds the CLI arguments for `larp.exe prepare-shaders`.
+/// `prepare-shaders` scans the game folder for shader containers and does not accept `--console`.
+pub fn prepare_shaders_args(cfg: &AppConfig) -> Vec<String> {
+    vec!["prepare-shaders".to_string(), to_wine_path(&cfg.game_dir)]
+}
+
+/// Runs `larp.exe prepare-shaders <game_dir>` to pre-warm the shader cache ahead of play.
 pub fn prepare_shaders(cfg: AppConfig, running: RunningChild, tx: Sender<LogEntry>) {
     let exe = cfg.larp_exe();
     if !exe.exists() {
@@ -1091,10 +1137,7 @@ pub fn prepare_shaders(cfg: AppConfig, running: RunningChild, tx: Sender<LogEntr
     }
     prepare_wine_prefix(&cfg, &tx);
 
-    let mut args = vec!["prepare-shaders".to_string(), to_wine_path(&cfg.game_exe())];
-    if cfg.profile == Profile::S {
-        args.extend(["--console".to_string(), "series-s".to_string()]);
-    }
+    let args = prepare_shaders_args(&cfg);
     let mut cmd = if cfg!(target_os = "linux") {
         let mut c = Command::new(&cfg.linux.wine_binary);
         c.arg(&exe);
@@ -1108,7 +1151,7 @@ pub fn prepare_shaders(cfg: AppConfig, running: RunningChild, tx: Sender<LogEntr
     apply_env(&mut cmd, &cfg);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-    push_log(&tx, LogKind::Setup, format!("Starting shader warm-up ({})...", cfg.profile.label()));
+    push_log(&tx, LogKind::Setup, "Starting shader warm-up...");
     let started = Instant::now();
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -1128,9 +1171,16 @@ pub fn prepare_shaders(cfg: AppConfig, running: RunningChild, tx: Sender<LogEntr
                     match reader.read_until(b'\n', &mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {
-                            let line = String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']).to_string();
+                            let line = strip_ansi(
+                                String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']),
+                            );
                             if !line.is_empty() {
-                                push_log(&tx, LogKind::Setup, line);
+                                let kind = if line.starts_with("error:") || line.starts_with("Error:") {
+                                    LogKind::Error
+                                } else {
+                                    LogKind::Setup
+                                };
+                                push_log(&tx, kind, line);
                             }
                         }
                     }
@@ -1142,6 +1192,7 @@ pub fn prepare_shaders(cfg: AppConfig, running: RunningChild, tx: Sender<LogEntr
     let h2 = pipe(err.map(|e| Box::new(e) as Box<dyn Read + Send>), tx.clone());
 
     let mut exit_ok = false;
+    let mut exit_code: Option<i32> = None;
     loop {
         std::thread::sleep(std::time::Duration::from_millis(250));
         let mut slot = running.lock().unwrap_or_else(|e| e.into_inner());
@@ -1149,6 +1200,7 @@ pub fn prepare_shaders(cfg: AppConfig, running: RunningChild, tx: Sender<LogEntr
             Some(Ok(None)) => {}
             Some(Ok(Some(st))) => {
                 exit_ok = st.success();
+                exit_code = st.code();
                 *slot = None;
                 break;
             }
@@ -1163,6 +1215,12 @@ pub fn prepare_shaders(cfg: AppConfig, running: RunningChild, tx: Sender<LogEntr
     let secs = started.elapsed().as_secs();
     if exit_ok {
         push_log(&tx, LogKind::Info, format!("Shader warm-up finished in {}m {}s.", secs / 60, secs % 60));
+    } else if let Some(code) = exit_code {
+        push_log(
+            &tx,
+            LogKind::Error,
+            format!("Shader warm-up exited with code {code} after {}m {}s.", secs / 60, secs % 60),
+        );
     } else {
         push_log(&tx, LogKind::Setup, format!("Shader warm-up stopped after {}m {}s.", secs / 60, secs % 60));
     }
@@ -1507,8 +1565,8 @@ pub fn run_nvprofile(cfg: AppConfig, tx: Sender<LogEntry>) {
     cmd.arg("nvprofile");
     match cmd.output() {
         Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = strip_ansi(String::from_utf8_lossy(&out.stdout).trim());
+            let stderr = strip_ansi(String::from_utf8_lossy(&out.stderr).trim());
             if !stdout.is_empty() {
                 push_log(&tx, LogKind::Setup, stdout);
             }
@@ -1719,5 +1777,37 @@ mod tests {
         assert!(tmp.join("bin/shader-replace/x.dxil").exists());
         assert!(!tmp.join("bin/bin").exists());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn prepare_shaders_args_pass_game_dir_without_console_flag() {
+        let tmp = std::env::temp_dir().join(format!("inf-test-prep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("game.exe"), b"MZ").unwrap();
+
+        for profile in [Profile::X, Profile::S] {
+            let cfg = AppConfig {
+                game_dir: tmp.clone(),
+                profile,
+                ..Default::default()
+            };
+            let args = prepare_shaders_args(&cfg);
+            assert_eq!(args.len(), 2, "unexpected args for {profile:?}: {args:?}");
+            assert_eq!(args[0], "prepare-shaders");
+            assert_eq!(args[1], to_wine_path(&tmp));
+            assert!(!args.iter().any(|a| a == "--console" || a == "series-s"));
+            assert!(!args[1].ends_with("game.exe"));
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn strip_ansi_removes_sgr_sequences() {
+        let raw = "\x1b[2m2026-12-14T05:12:00.140345Z\x1b[0m \x1b[32m INFO\x1b[0m \x1b[2mlarp\x1b[0m\x1b[2m:\x1b[0m Infinite v1.0.0 build \x1b[3mbuild\x1b[0m\x1b[2m=\x1b[0m\"VODKA-BUILD-ID:dev;\"";
+        assert_eq!(
+            strip_ansi(raw),
+            "2026-12-14T05:12:00.140345Z  INFO larp: Infinite v1.0.0 build build=\"VODKA-BUILD-ID:dev;\""
+        );
     }
 }
