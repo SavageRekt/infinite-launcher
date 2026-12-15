@@ -37,9 +37,22 @@ pub const DEFER_LIST_MODES: [(&str, &str); 3] = [
     ("off", "Off (Single-thread)"),
 ];
 pub const AUTO_ON_OFF: [(&str, &str); 3] = [
-    ("auto", "Auto (Recommended)"),
-    ("on", "Force On"),
-    ("off", "Off"),
+    ("off", "Off (Recommended)"),
+    ("auto", "Auto (Safe Off)"),
+    ("on", "Force On (Experimental)"),
+];
+pub const NR_SCALES: [&str; 3] = ["100%", "75%", "50%"];
+pub const ANISOTROPY_VALUES: [(&str, &str); 4] = [
+    ("default", "Default (Game)"),
+    ("4", "4x Floor"),
+    ("8", "8x Floor"),
+    ("16", "16x Floor"),
+];
+pub const RT_HOLD_MODES: [(&str, &str); 4] = [
+    ("auto", "Auto (60 on AMD, 0 on NV)"),
+    ("0", "Off (0 frames)"),
+    ("60", "60 frames"),
+    ("300", "300 frames (AMD Safe)"),
 ];
 pub const FP_FOV_VALUES: [&str; 10] = [
     "default", "70", "75", "80", "85", "90", "95", "100", "105", "110",
@@ -155,11 +168,14 @@ pub struct AppConfig {
     pub dlss_preset: String,
     pub dlss_reactive: bool,
     pub dlss_rr: bool,
+    pub dlss_nr: bool,
+    pub dlss_nr_scale: String,
     pub hdr: bool,
     pub first_person_fov: String,
     pub frame_generation: String,
     pub reflex: String,
     pub texture_detail: String,
+    pub anisotropy: String,
     pub stream_budget: String,
     pub card_budget_mb: String,
     pub heap_ahead: bool,
@@ -170,6 +186,16 @@ pub struct AppConfig {
     pub hybrid_mem: String,
     pub async_alloc_reset: bool,
     pub driver_bg_low: bool,
+    pub adaptive_mip_limits: bool,
+    pub scoped_barriers: bool,
+    pub batch_detile: bool,
+    pub residency_priority: bool,
+    pub record_order: bool,
+    pub hair_tile_shadows: bool,
+    pub rt_hold_frames: String,
+    pub safe_mode: u8,
+    pub cache_dir: PathBuf,
+    pub auto_backup_saves: bool,
     pub minimize_on_play: bool,
     pub mods_enabled: bool,
     pub licenses: Licenses,
@@ -241,21 +267,34 @@ impl Default for AppConfig {
             dlss_preset: "default".to_string(),
             dlss_reactive: false,
             dlss_rr: false,
+            dlss_nr: false,
+            dlss_nr_scale: "100%".to_string(),
             hdr: false,
             first_person_fov: "default".to_string(),
             frame_generation: "off".to_string(),
             reflex: "default".to_string(),
             texture_detail: "default".to_string(),
+            anisotropy: "default".to_string(),
             stream_budget: "default".to_string(),
             card_budget_mb: "default".to_string(),
             heap_ahead: true,
             descriptor_stripes: 1,
             defer_lists: "on".to_string(),
             async_compute: true,
-            submit_ahead: "auto".to_string(),
-            hybrid_mem: "auto".to_string(),
-            async_alloc_reset: true,
-            driver_bg_low: true,
+            submit_ahead: "off".to_string(),
+            hybrid_mem: "off".to_string(),
+            async_alloc_reset: false,
+            driver_bg_low: false,
+            adaptive_mip_limits: false,
+            scoped_barriers: false,
+            batch_detile: false,
+            residency_priority: true,
+            record_order: true,
+            hair_tile_shadows: true,
+            rt_hold_frames: "auto".to_string(),
+            safe_mode: 0,
+            cache_dir: PathBuf::new(),
+            auto_backup_saves: true,
             minimize_on_play: true,
             mods_enabled: true,
             licenses: Licenses::All,
@@ -315,9 +354,13 @@ impl AppConfig {
         self.descriptor_stripes = 1;
         self.defer_lists = "on".into();
         self.async_compute = true;
-        self.submit_ahead = "auto".into();
-        self.hybrid_mem = "auto".into();
-        self.async_alloc_reset = true;
+        self.submit_ahead = "off".into();
+        self.hybrid_mem = "off".into();
+        self.async_alloc_reset = false;
+        self.driver_bg_low = false;
+        self.residency_priority = true;
+        self.record_order = true;
+        self.hair_tile_shadows = true;
         self.card_budget_mb = "default".into();
         match preset {
             PerfPreset::Native4k60 => {
@@ -516,5 +559,30 @@ impl AppConfig {
 
     pub fn installed_version(&self) -> Option<String> {
         std::fs::read_to_string(self.install_dir.join("VERSION")).ok().map(|s| s.trim().to_string())
+    }
+
+    /// Active shader/pipeline cache directory (custom override if set, else `<install_dir>/cache`).
+    pub fn effective_cache_dir(&self) -> PathBuf {
+        if !self.cache_dir.as_os_str().is_empty() {
+            self.cache_dir.clone()
+        } else {
+            self.install_dir.join("cache")
+        }
+    }
+
+    /// Reads `<Identity ... Version="...">` from `MicrosoftGame.Config` in `game_dir` (Port-Gellhorn check).
+    pub fn game_version(&self) -> Option<String> {
+        if self.game_dir.as_os_str().is_empty() {
+            return None;
+        }
+        let raw = std::fs::read_to_string(self.game_dir.join("MicrosoftGame.Config")).ok()?;
+        let id_pos = raw.find("<Identity")?;
+        let slice = &raw[id_pos..];
+        let end = slice.find('>')?;
+        let tag = &slice[..end];
+        let vpos = tag.find("Version=\"")?;
+        let rest = &tag[vpos + 9..];
+        let vend = rest.find('"')?;
+        Some(rest[..vend].to_string())
     }
 }

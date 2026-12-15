@@ -432,10 +432,210 @@ pub fn restore_backup(cfg: &AppConfig, backup: &SaveBackup) -> Result<String, St
     Ok(format!("Restored '{}'{}", backup.name, note))
 }
 
+/// Soft-deletes a backup into `save-backups/deleted/` so the user can Undo (Port-Gellhorn goodie).
 pub fn delete_backup(cfg: &AppConfig, backup: &SaveBackup) -> Result<(), String> {
-    let _ = fs::remove_file(&backup.zip_path);
-    let _ = fs::remove_file(backups_dir(cfg).join(format!("{}.meta.json", backup.id)));
+    let del = backups_dir(cfg).join("deleted");
+    let _ = fs::create_dir_all(&del);
+    let dst_zip = del.join(format!("{}.zip", backup.id));
+    if backup.zip_path.exists() {
+        let _ = fs::rename(&backup.zip_path, &dst_zip).or_else(|_| fs::remove_file(&backup.zip_path).map(|()| ()));
+    }
+    let meta_src = backups_dir(cfg).join(format!("{}.meta.json", backup.id));
+    if meta_src.exists() {
+        let mut restored = backup.clone();
+        restored.zip_path = backups_dir(cfg).join(format!("{}.zip", backup.id));
+        if let Ok(json) = serde_json::to_string_pretty(&restored) {
+            let _ = fs::write(del.join(format!("{}.meta.json", backup.id)), json);
+        }
+        let _ = fs::remove_file(&meta_src);
+    }
     Ok(())
+}
+
+/// Restores the most recently soft-deleted save backup.
+pub fn undo_last_delete(cfg: &AppConfig) -> Result<String, String> {
+    let del = backups_dir(cfg).join("deleted");
+    let mut candidates: Vec<(std::time::SystemTime, String)> = Vec::new();
+    for entry in fs::read_dir(&del).into_iter().flatten().flatten() {
+        let p = entry.path();
+        if p.extension().is_some_and(|e| e == "zip")
+            && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+        {
+            let mtime = entry.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+            candidates.push((mtime, stem.to_string()));
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    let Some((_, id)) = candidates.into_iter().next() else {
+        return Err("No deleted backup to restore.".to_string());
+    };
+    let bdir = backups_dir(cfg);
+    fs::create_dir_all(&bdir).map_err(|e| format!("Create backups dir: {e}"))?;
+    let src_zip = del.join(format!("{id}.zip"));
+    let dst_zip = bdir.join(format!("{id}.zip"));
+    fs::rename(&src_zip, &dst_zip).map_err(|e| format!("Restore zip: {e}"))?;
+    let src_meta = del.join(format!("{id}.meta.json"));
+    if src_meta.exists() {
+        let _ = fs::rename(&src_meta, bdir.join(format!("{id}.meta.json")));
+    }
+    Ok(format!("Restored deleted backup '{id}'."))
+}
+
+pub fn has_deleted_backups(cfg: &AppConfig) -> bool {
+    let del = backups_dir(cfg).join("deleted");
+    fs::read_dir(del)
+        .ok()
+        .is_some_and(|mut rd| rd.any(|e| e.ok().is_some_and(|f| f.path().extension().is_some_and(|x| x == "zip"))))
+}
+
+fn dir_content_fingerprint(root: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mut files = Vec::new();
+    fn collect(dir: &Path, base: &Path, out: &mut Vec<(String, PathBuf)>) {
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                collect(&p, base, out);
+            } else if p.is_file() {
+                let rel = p.strip_prefix(base).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+                out.push((rel, p));
+            }
+        }
+    }
+    collect(root, root, &mut files);
+    if files.is_empty() {
+        return None;
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hasher = Sha256::new();
+    for (rel, path) in files {
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        if let Ok(bytes) = fs::read(&path) {
+            hasher.update(&bytes);
+        }
+    }
+    Some(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Port-Gellhorn goodie: takes a content-deduplicated automatic save backup before launch
+/// (skipping if unchanged since last auto-backup) and retains the 10 most recent auto-backups.
+pub fn auto_backup_before_play(cfg: &AppConfig) -> Option<String> {
+    if !cfg.auto_backup_saves {
+        return None;
+    }
+    let summary = inspect_live_saves(cfg)?;
+    if summary.total_bytes == 0 {
+        return None;
+    }
+    let fp = dir_content_fingerprint(&summary.saves_dir)?;
+    let fp_file = backups_dir(cfg).join(".last_auto_sha256");
+    if fs::read_to_string(&fp_file).ok().is_some_and(|prev| prev.trim() == fp) {
+        return None;
+    }
+    let backup = create_backup(cfg, "Auto (Pre-Play)", "Automatic pre-play snapshot", true).ok()?;
+    let _ = fs::write(&fp_file, &fp);
+    // Prune older auto-backups beyond 10 (never touch manual backups).
+    let mut autos: Vec<SaveBackup> = list_backups(cfg)
+        .into_iter()
+        .filter(|b| b.name.starts_with("Auto (Pre-Play)"))
+        .collect();
+    if autos.len() > 10 {
+        for old in autos.drain(10..) {
+            let _ = fs::remove_file(&old.zip_path);
+            let _ = fs::remove_file(backups_dir(cfg).join(format!("{}.meta.json", old.id)));
+        }
+    }
+    Some(backup.id)
+}
+
+/// Port-Gellhorn goodie: scans common locations for other ports' `7952987A` / `saves` folders
+/// (VODKA, Port Gellhorn, LarpCity, CNF, VIctory) for 1-click import.
+pub fn scan_other_ports(cfg: &AppConfig) -> Vec<(String, String, PathBuf)> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        roots.push(PathBuf::from(local));
+    }
+    if let Some(roam) = std::env::var_os("APPDATA") {
+        roots.push(PathBuf::from(roam));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let h = PathBuf::from(home);
+        roots.push(h.join(".local/share"));
+        roots.push(h.join(".cache"));
+        roots.push(h.join("Downloads"));
+    }
+    let own = fs::canonicalize(cfg.install_dir.join("data")).ok();
+    let mut found = Vec::new();
+    let mut visited = 0usize;
+    fn walk(dir: &Path, depth: usize, own: &Option<PathBuf>, out: &mut Vec<(String, String, PathBuf)>, visited: &mut usize) {
+        if depth == 0 || *visited > 4000 {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            *visited += 1;
+            if *visited > 4000 {
+                break;
+            }
+            let p = e.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
+            if name.starts_with('.') && depth < 3 {
+                continue;
+            }
+            if is_title_id(name) {
+                let saves = p.join("saves");
+                if saves.is_dir() && dir_size(&saves) > 0 {
+                    let parent_canon = p.parent().and_then(|pr| fs::canonicalize(pr).ok());
+                    if own.is_some() && parent_canon == *own {
+                        continue;
+                    }
+                    let label = p
+                        .parent()
+                        .and_then(|pr| pr.parent())
+                        .and_then(|gp| gp.file_name())
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("External Port")
+                        .to_string();
+                    out.push((label, name.to_uppercase(), saves));
+                    continue;
+                }
+            }
+            walk(&p, depth - 1, own, out, visited);
+        }
+    }
+    for r in roots {
+        if r.is_dir() {
+            walk(&r, 3, &own, &mut found, &mut visited);
+        }
+    }
+    found
+}
+
+/// Reads offline achievements recorded by Infinite (`achievements.txt` beside `settings.ini`).
+/// Returns `(unlocked_100_count, sorted_entries_id_percent)`.
+pub fn load_achievements(cfg: &AppConfig) -> (usize, Vec<(u32, u8)>) {
+    let Some(tid) = discover_title_id(cfg) else {
+        return (0, Vec::new());
+    };
+    let path = cfg.install_dir.join("data").join(tid).join("achievements.txt");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return (0, Vec::new());
+    };
+    let mut items: Vec<(u32, u8)> = raw
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter_map(|line| {
+            let (id, pct) = line.split_once(char::is_whitespace)?;
+            Some((id.trim().parse().ok()?, pct.trim().parse::<u8>().ok()?.min(100)))
+        })
+        .collect();
+    items.sort_by_key(|&(id, _)| id);
+    let unlocked = items.iter().filter(|&&(_, p)| p == 100).count();
+    (unlocked, items)
 }
 
 pub fn export_backup(backup: &SaveBackup, dest: &Path) -> Result<(), String> {

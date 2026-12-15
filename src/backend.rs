@@ -75,6 +75,116 @@ pub struct Stats {
     pub last_played: Option<String>,
 }
 
+/// Port-Gellhorn style post-run crash diagnosis returned when a game session exits abnormally
+/// or logs severe GPU/relay stalls.
+#[derive(Debug, Clone)]
+pub struct CrashReport {
+    pub exit_code: Option<i32>,
+    pub headline: String,
+    pub detail: String,
+    pub suggest_safe_mode: u8,
+    pub world_entry_tdr: bool,
+}
+
+pub fn decode_exit_code(code: i32) -> &'static str {
+    match code as u32 {
+        0x887A_0005 => "DXGI_ERROR_DEVICE_REMOVED (GPU driver reset)",
+        0x887A_0006 => "DXGI_ERROR_DEVICE_HUNG (GPU timed out / TDR)",
+        0x887A_0007 => "DXGI_ERROR_DEVICE_RESET",
+        0xC000_0409 => "STATUS_STACK_BUFFER_OVERRUN / FastFail (often OOM or guard abort)",
+        0xC000_00FD => "STATUS_STACK_OVERFLOW",
+        0xC000_0005 => "STATUS_ACCESS_VIOLATION",
+        0xC000_013A => "STATUS_CONTROL_C_EXIT (console closed)",
+        _ => "Abnormal termination",
+    }
+}
+
+pub fn diagnose_run(exit_code: Option<i32>, play_log: &Path) -> Option<CrashReport> {
+    let tail = {
+        use std::io::{Read, Seek, SeekFrom};
+        std::fs::File::open(play_log)
+            .ok()
+            .and_then(|mut f| {
+                let len = f.metadata().ok()?.len();
+                let keep = len.min(256 * 1024);
+                let _ = f.seek(SeekFrom::End(-(keep as i64)));
+                let mut buf = Vec::with_capacity(keep as usize);
+                f.read_to_end(&mut buf).ok()?;
+                Some(String::from_utf8_lossy(&buf).into_owned())
+            })
+            .unwrap_or_default()
+    };
+    let lower = tail.to_ascii_lowercase();
+    let had_device_lost = lower.contains("device removed")
+        || lower.contains("dxgi_error_device")
+        || matches!(exit_code.map(|c| c as u32), Some(0x887A_0005 | 0x887A_0006 | 0x887A_0007));
+    let had_relay_stall = lower.contains("card wait ended what=\"the relay\"")
+        || lower.contains("wait on gpu fence timed out");
+    let had_oom = lower.contains("out of memory") || lower.contains("e_outofmemory");
+
+    // Check if the last draws/frame line showed <1000 draws (Port-Gellhorn AMD world-entry TDR heuristic).
+    let last_draws: Option<u32> = tail
+        .lines()
+        .rev()
+        .find_map(|l| {
+            let pos = l.find(" draws/frame")?;
+            let before = l[..pos].trim_end();
+            before.split(|c: char| !c.is_ascii_digit()).next_back()?.parse().ok()
+        });
+    let world_entry_tdr = had_device_lost && last_draws.is_some_and(|d| d < 1000);
+
+    let abnormal = exit_code.is_some_and(|c| c != 0 && c != 82 && (c as u32) != 0xC000_013A);
+    if !abnormal && !had_device_lost && !had_relay_stall {
+        return None;
+    }
+
+    if world_entry_tdr {
+        return Some(CrashReport {
+            exit_code,
+            headline: "GPU timed out right as the world appeared".to_string(),
+            detail: "Detected a device-hung/removed exit with low draw counts. Safe Mode extends RT world-entry holdback to 300 frames.".to_string(),
+            suggest_safe_mode: 1,
+            world_entry_tdr: true,
+        });
+    }
+    if had_device_lost {
+        let code_txt = exit_code.map(|c| format!(" (0x{:08X}: {})", c as u32, decode_exit_code(c))).unwrap_or_default();
+        return Some(CrashReport {
+            exit_code,
+            headline: format!("GPU device lost or reset{code_txt}"),
+            detail: "Try Safe Mode (disables experimental flags, trims VRAM retention) or Max Compatibility Mode (RT off + DRED).".to_string(),
+            suggest_safe_mode: 1,
+            world_entry_tdr: false,
+        });
+    }
+    if had_oom {
+        return Some(CrashReport {
+            exit_code,
+            headline: "Ran out of video or system memory".to_string(),
+            detail: "Close heavy background apps, reduce Stream Budget / Texture Detail, or apply Safe Mode.".to_string(),
+            suggest_safe_mode: 1,
+            world_entry_tdr: false,
+        });
+    }
+    if had_relay_stall && !abnormal {
+        return Some(CrashReport {
+            exit_code,
+            headline: "Detected GPU relay stalls (>1s frame freezes)".to_string(),
+            detail: "Ensure experimental Submit-Ahead, Hybrid ReBAR Memory, and Driver BG Priority are OFF in Graphics.".to_string(),
+            suggest_safe_mode: 1,
+            world_entry_tdr: false,
+        });
+    }
+    let code = exit_code.unwrap_or(-1);
+    Some(CrashReport {
+        exit_code,
+        headline: format!("Game exited unexpectedly (0x{:08X}: {})", code as u32, decode_exit_code(code)),
+        detail: "Enable Safe Mode to run without experimental switches, or export a scrubbed diagnostic bundle.".to_string(),
+        suggest_safe_mode: 1,
+        world_entry_tdr: false,
+    })
+}
+
 pub type RunningChild = Arc<Mutex<Option<Child>>>;
 
 pub fn push_log(tx: &Sender<LogEntry>, kind: LogKind, message: impl Into<String>) {
@@ -116,40 +226,56 @@ pub fn to_wine_path(path: &Path) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpscalerKind {
     Dlss,
+    DlssRr,
     Fsr,
     Streamline,
+    DlssNrRtx50,
+    DlssNrCompat,
 }
 
 impl UpscalerKind {
-    pub const ALL: [Self; 3] = [Self::Dlss, Self::Fsr, Self::Streamline];
+    pub const ALL: [Self; 6] = [
+        Self::Dlss,
+        Self::DlssRr,
+        Self::Fsr,
+        Self::Streamline,
+        Self::DlssNrRtx50,
+        Self::DlssNrCompat,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Dlss => "NVIDIA DLSS (~59 MB)",
-            Self::Fsr => "AMD FSR (~84 MB)",
-            Self::Streamline => "NVIDIA Streamline (276 MB -> 10 MB)",
+            Self::DlssRr => "NVIDIA DLSS Ray Reconstruction (~105 MB)",
+            Self::Fsr => "AMD FSR 3.1 (~84 MB)",
+            Self::Streamline => "NVIDIA Streamline + DLSS-G (276 MB -> 10 MB)",
+            Self::DlssNrRtx50 => "DLSS 5 Neural Rendering (RTX 50, Signed)",
+            Self::DlssNrCompat => "DLSS 5 Neural Rendering (RTX 20/30/40, openNR)",
         }
     }
 
     pub fn repo(self) -> &'static str {
         match self {
-            Self::Dlss => "NVIDIA/DLSS",
+            Self::Dlss | Self::DlssRr => "NVIDIA/DLSS",
             Self::Fsr => "GPUOpen-LibrariesAndSDKs/FidelityFX-SDK",
             Self::Streamline => "NVIDIA-RTX/Streamline",
+            Self::DlssNrRtx50 | Self::DlssNrCompat => "ShyVortex/dlss-unlocked",
         }
     }
 
     pub fn pinned_tag(self) -> &'static str {
         match self {
-            Self::Dlss => "v310.9.16",
+            Self::Dlss | Self::DlssRr => "v310.9.16",
             Self::Fsr => "v2.4.0",
             Self::Streamline => "v2.14.16",
+            Self::DlssNrRtx50 | Self::DlssNrCompat => "NR-v0.10.11",
         }
     }
 
     pub fn folder(self) -> &'static str {
         match self {
-            Self::Dlss => "dlss",
+            Self::Dlss | Self::DlssRr | Self::DlssNrRtx50 => "dlss",
+            Self::DlssNrCompat => "dlss-nr-compat",
             Self::Fsr => "fsr",
             Self::Streamline => "streamline",
         }
@@ -158,6 +284,8 @@ impl UpscalerKind {
     pub fn files(self) -> &'static [&'static str] {
         match self {
             Self::Dlss => &["nvngx_dlss.dll"],
+            Self::DlssRr => &["nvngx_dlssd.dll"],
+            Self::DlssNrRtx50 | Self::DlssNrCompat => &["nvngx_dlssnr.dll"],
             Self::Fsr => &[
                 "amd_fidelityfx_loader_dx12.dll",
                 "amd_fidelityfx_upscaler_dx12.dll",
@@ -309,6 +437,57 @@ fn install_one_upscaler(cfg: &AppConfig, kind: UpscalerKind, tx: &Sender<LogEntr
             let url = format!("https://github.com/NVIDIA/DLSS/raw/{tag}/lib/Windows_x86_64/rel/nvngx_dlss.dll");
             let sha = is_pinned.then_some("d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e");
             download_upscaler_file(&url, &dir.join("nvngx_dlss.dll"), sha, true, tx)?;
+        }
+        UpscalerKind::DlssRr => {
+            // VODKA v0.7.3 pinned NVIDIA DLSS Ray Reconstruction 310.9.16 DLL.
+            let url = "https://github.com/NVIDIA/DLSS/raw/9981c6350dc58c0ce21f024fd65e31e851c31689/lib/Windows_x86_64/rel/nvngx_dlssd.dll";
+            let sha = Some("b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee");
+            download_upscaler_file(url, &dir.join("nvngx_dlssd.dll"), sha, true, tx)?;
+        }
+        UpscalerKind::DlssNrRtx50 | UpscalerKind::DlssNrCompat => {
+            // VODKA v0.7.3 SHA-256-pinned DLSS 5 Neural Rendering archive (only extracts the exact verified DLL).
+            const NR_URL: &str = "https://github.com/ShyVortex/dlss-unlocked/releases/download/NR-v0.10.11/dlss-unlocked-standalone-NR-v0.10.11.zip";
+            const NR_ZIP_SHA: &str = "ccdaeed76f8a1cf4247909b11635b79aa23a727012a7baf867c8b4796f7488e4";
+            let (member, dll_sha) = match kind {
+                UpscalerKind::DlssNrRtx50 => (
+                    "OptiScaler/streamline/nvngx_dlssnr.dll",
+                    "2bc19bc09a7b89dd44f73e2ac0108fcc586e2154bdd0830f242f4f040e28789f",
+                ),
+                _ => (
+                    "nvngx_dlssnr.dll",
+                    "cdfa6c1ec784867182164c7836f324f087b5c9f374d0c9fe46f54999feabf3ed",
+                ),
+            };
+            let archive_path = dir.join("dlss-nr.zip");
+            download_upscaler_file(NR_URL, &archive_path, Some(NR_ZIP_SHA), false, tx)?;
+            let file = std::fs::File::open(&archive_path).map_err(|e| e.to_string())?;
+            let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+            let mut entry = archive.by_name(member).map_err(|e| format!("Archive missing {member}: {e}"))?;
+            let dest = dir.join("nvngx_dlssnr.dll");
+            let part = dir.join("nvngx_dlssnr.dll.part");
+            let mut out = std::fs::File::create(&part).map_err(|e| e.to_string())?;
+            let mut hasher = Sha256::new();
+            let mut buf = vec![0u8; 256 * 1024];
+            loop {
+                let n = entry.read(&mut buf).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                std::io::Write::write_all(&mut out, &buf[..n]).map_err(|e| e.to_string())?;
+                hasher.update(&buf[..n]);
+            }
+            drop(out);
+            let _ = std::fs::remove_file(&archive_path);
+            let got: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            if !got.eq_ignore_ascii_case(dll_sha) {
+                let _ = std::fs::remove_file(&part);
+                return Err(format!("SHA-256 mismatch for {member}: expected {dll_sha}, got {got}"));
+            }
+            if dest.exists() {
+                let _ = std::fs::remove_file(&dest);
+            }
+            std::fs::rename(&part, &dest).map_err(|e| e.to_string())?;
+            push_log(tx, LogKind::Info, format!("Verified SHA-256 & extracted nvngx_dlssnr.dll into {}", dir.display()));
         }
         UpscalerKind::Fsr => {
             let base = format!("https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/raw/{tag}/Kits/FidelityFX/signedbin");
@@ -524,6 +703,106 @@ pub fn default_bindings() -> &'static str {
     include_str!("../assets/bindings.ini")
 }
 
+/// Port-Gellhorn goodie: snapshots `bin/larp.exe` and `bin/shader-replace` into `bin.previous/`
+/// before installing/upgrading so the user can roll back in 1 click.
+fn backup_bin_for_rollback(install_dir: &Path) {
+    let bin = install_dir.join("bin");
+    if !bin.join("larp.exe").exists() {
+        return;
+    }
+    let prev = install_dir.join("bin.previous");
+    let _ = std::fs::remove_dir_all(&prev);
+    if std::fs::create_dir_all(&prev).is_err() {
+        return;
+    }
+    let _ = std::fs::copy(bin.join("larp.exe"), prev.join("larp.exe"));
+    if let Ok(ver) = std::fs::read(install_dir.join("VERSION")) {
+        let _ = std::fs::write(prev.join("VERSION"), ver);
+    }
+    let sr = bin.join("shader-replace");
+    if sr.is_dir() {
+        let _ = copy_dir_recursive(&sr, &prev.join("shader-replace"));
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)?.flatten() {
+        let p = entry.path();
+        let target = dst.join(entry.file_name());
+        if p.is_dir() {
+            copy_dir_recursive(&p, &target)?;
+        } else {
+            let _ = std::fs::copy(&p, &target);
+        }
+    }
+    Ok(())
+}
+
+pub fn has_rollback(cfg: &AppConfig) -> Option<String> {
+    let prev = cfg.install_dir.join("bin.previous");
+    if prev.join("larp.exe").exists() {
+        Some(
+            std::fs::read_to_string(prev.join("VERSION"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "previous".to_string()),
+        )
+    } else {
+        None
+    }
+}
+
+pub fn rollback_engine(cfg: &AppConfig, tx: &Sender<LogEntry>) -> Result<String, String> {
+    let prev = cfg.install_dir.join("bin.previous");
+    if !prev.join("larp.exe").exists() {
+        return Err("No previous engine snapshot available.".to_string());
+    }
+    let bin = cfg.install_dir.join("bin");
+    std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
+    std::fs::copy(prev.join("larp.exe"), bin.join("larp.exe")).map_err(|e| format!("Restore larp.exe: {e}"))?;
+    let prev_sr = prev.join("shader-replace");
+    if prev_sr.is_dir() {
+        let dst_sr = bin.join("shader-replace");
+        let _ = std::fs::remove_dir_all(&dst_sr);
+        copy_dir_recursive(&prev_sr, &dst_sr).map_err(|e| format!("Restore shader-replace: {e}"))?;
+    }
+    let ver = std::fs::read_to_string(prev.join("VERSION"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "previous".to_string());
+    let _ = std::fs::write(cfg.install_dir.join("VERSION"), &ver);
+    push_log(tx, LogKind::Info, format!("Rolled back Infinite runner to {ver}."));
+    Ok(ver)
+}
+
+/// Installs a locally built `larp.exe` and `shader-replace/` pack (including all promoted
+/// `.cbvs`/`.srvs`/`.tsrvs`/`.tuavs`/`.views`/`.interface`/`.dxil` sidecars) into `install_dir/bin/`.
+pub fn install_local_build(cfg: &AppConfig, exe_src: &Path, sr_src: &Path, version_tag: &str, tx: &Sender<LogEntry>) -> Result<(), String> {
+    if !exe_src.is_file() {
+        return Err(format!("Missing built runner: {}", exe_src.display()));
+    }
+    backup_bin_for_rollback(&cfg.install_dir);
+    let bin = cfg.install_dir.join("bin");
+    std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
+    std::fs::copy(exe_src, bin.join("larp.exe")).map_err(|e| format!("Copy larp.exe: {e}"))?;
+    if sr_src.is_dir() {
+        let dst_sr = bin.join("shader-replace");
+        let _ = std::fs::remove_dir_all(&dst_sr);
+        copy_dir_recursive(sr_src, &dst_sr).map_err(|e| format!("Copy shader-replace: {e}"))?;
+    }
+    let _ = std::fs::write(cfg.install_dir.join("VERSION"), version_tag);
+    let bindings = cfg.install_dir.join("bindings.ini");
+    if !bindings.exists() {
+        let _ = std::fs::write(&bindings, default_bindings());
+    }
+    write_options(cfg);
+    push_log(tx, LogKind::Info, format!("Installed local Infinite {version_tag} build + promoted shaders."));
+    Ok(())
+}
+
 /// Downloads a specific release (or the newest when `tag` is `None`) into the install folder.
 pub fn install_latest(cfg: AppConfig, tx: Sender<LogEntry>, busy: Arc<AtomicBool>) {
     install_release(cfg, None, tx, busy);
@@ -578,6 +857,7 @@ pub fn install_release(cfg: AppConfig, tag: Option<String>, tx: Sender<LogEntry>
     if let Err(e) = stream_download(dl_url, &zip_path, token.as_deref(), octet, asset.sha256(), false, &tx) {
         return push_log(&tx, LogKind::Error, e);
     }
+    backup_bin_for_rollback(&cfg.install_dir);
     let bin = cfg.install_dir.join("bin");
     if let Err(e) = extract(&zip_path, &bin) {
         return push_log(&tx, LogKind::Error, format!("Unpack failed: {e}"));
@@ -606,6 +886,7 @@ pub fn install_from_zip(cfg: AppConfig, zip_path: PathBuf, tx: Sender<LogEntry>,
     let _guard = Guard(busy);
 
     push_log(&tx, LogKind::Setup, format!("Unpacking {}...", zip_path.display()));
+    backup_bin_for_rollback(&cfg.install_dir);
     let bin = cfg.install_dir.join("bin");
     if let Err(e) = extract(&zip_path, &bin) {
         return push_log(&tx, LogKind::Error, format!("Unpack failed: {e}"));
@@ -683,7 +964,8 @@ pub fn dir_size_mb(path: &Path) -> u64 {
 
 fn apply_env(cmd: &mut Command, cfg: &AppConfig) {
     let root = &cfg.install_dir;
-    let (cache, data, logs) = (root.join("cache"), root.join("data"), root.join("logs"));
+    let cache = cfg.effective_cache_dir();
+    let (data, logs) = (root.join("data"), root.join("logs"));
     for dir in [
         &cache,
         &data,
@@ -697,7 +979,7 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig) {
         let _ = std::fs::create_dir_all(dir);
     }
     for (k, _) in std::env::vars() {
-        if k.starts_with("LARP_") {
+        if k.starts_with("LARP_") || k.starts_with("VODKA_") {
             cmd.env_remove(k);
         }
     }
@@ -722,7 +1004,13 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig) {
     }
     cmd.env("LARP_DLSS_REACTIVE", if cfg.dlss_reactive { "1" } else { "0" });
     if cfg.dlss_rr {
-        cmd.env("LARP_DLSS_RR", "1");
+        cmd.env("LARP_RR", "1");
+    }
+    if cfg.dlss_nr {
+        cmd.env("LARP_NEURAL_RENDERING", "1");
+        if cfg.dlss_nr_scale != "100%" && !cfg.dlss_nr_scale.trim().is_empty() {
+            cmd.env("LARP_NEURAL_RENDERING_SCALE", cfg.dlss_nr_scale.trim());
+        }
     }
     if cfg.hdr {
         cmd.env("LARP_HDR", "1");
@@ -739,9 +1027,12 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig) {
     if cfg.texture_detail != "default" {
         cmd.env("LARP_TEXTURE_DETAIL", &cfg.texture_detail);
     }
-    cmd.env("LARP_HEAP_AHEAD", if cfg.heap_ahead { "1" } else { "0" });
+    if cfg.anisotropy != "default" && !cfg.anisotropy.trim().is_empty() {
+        cmd.env("LARP_ANISOTROPY", cfg.anisotropy.trim());
+    }
+    cmd.env("LARP_HEAP_AHEAD", if cfg.heap_ahead && cfg.safe_mode == 0 { "1" } else { "0" });
     cmd.env("LARP_DESCRIPTOR_STRIPES", cfg.descriptor_stripes.to_string());
-    // Infinite v1.0.0 + Kelvaroq-inspired performance switches
+    // Infinite v1.1.0 (VODKA v0.7.3 + SHADDER v10.0 + Port-Gellhorn v0.13.1) switches
     match cfg.defer_lists.as_str() {
         "off" => {
             cmd.env("LARP_DEFER_LISTS", "0");
@@ -753,27 +1044,42 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig) {
             cmd.env("LARP_DEFER_LISTS", "1");
         }
     }
-    cmd.env("LARP_ASYNC_COMPUTE", if cfg.async_compute { "1" } else { "0" });
-    match cfg.submit_ahead.as_str() {
-        "on" => {
-            cmd.env("LARP_SUBMIT_AHEAD", "1");
-        }
-        "off" => {
-            cmd.env("LARP_SUBMIT_AHEAD", "0");
-        }
-        _ => {}
+    cmd.env("LARP_ASYNC_COMPUTE", if cfg.async_compute && cfg.safe_mode == 0 { "1" } else { "0" });
+    // Experimental flags: strictly opt-in ("on") and force-disabled in Safe Mode to prevent relay stalls.
+    if cfg.safe_mode == 0 && cfg.submit_ahead == "on" {
+        cmd.env("LARP_SUBMIT_AHEAD", "1");
+    } else {
+        cmd.env("LARP_SUBMIT_AHEAD", "0");
     }
-    match cfg.hybrid_mem.as_str() {
-        "on" => {
-            cmd.env("LARP_HYBRID_MEM", "1");
-        }
-        "off" => {
-            cmd.env("LARP_HYBRID_MEM", "0");
-        }
-        _ => {}
+    if cfg.safe_mode == 0 && cfg.hybrid_mem == "on" {
+        cmd.env("LARP_HEAP_DIRECT", "1");
+        cmd.env("LARP_OBJECT_DIRECT", "1");
+    } else {
+        cmd.env("LARP_HEAP_DIRECT", "0");
+        cmd.env("LARP_OBJECT_DIRECT", "0");
     }
-    cmd.env("LARP_ASYNC_ALLOC_RESET", if cfg.async_alloc_reset { "1" } else { "0" });
-    cmd.env("LARP_DRIVER_BG_LOW", if cfg.driver_bg_low { "1" } else { "0" });
+    if cfg.adaptive_mip_limits {
+        cmd.env("LARP_ADAPTIVE_MIP_LIMITS", "1");
+    }
+    if cfg.safe_mode == 0 && cfg.scoped_barriers {
+        cmd.env("VODKA_SCOPED_BARRIERS", "1");
+    }
+    if cfg.safe_mode == 0 && cfg.batch_detile {
+        cmd.env("VODKA_BATCH_DETILE", "1");
+    }
+    cmd.env("LARP_RESIDENCY_PRIORITY", if cfg.residency_priority { "1" } else { "0" });
+    cmd.env("LARP_RECORD_ORDER", if cfg.record_order && cfg.safe_mode == 0 { "1" } else { "0" });
+    cmd.env("LARP_HAIR_TILE_SHADOWS", if cfg.hair_tile_shadows { "on" } else { "off" });
+    if cfg.safe_mode >= 1 {
+        cmd.env("LARP_RT_HOLD_FRAMES", "300");
+        cmd.env("LARP_KEPT_MIPS_MB", "256");
+    } else if cfg.rt_hold_frames != "auto" && !cfg.rt_hold_frames.trim().is_empty() {
+        cmd.env("LARP_RT_HOLD_FRAMES", cfg.rt_hold_frames.trim());
+    }
+    if cfg.safe_mode >= 2 {
+        cmd.env("LARP_RT", "off");
+        cmd.env("LARP_D3D12_DRED", "1");
+    }
     // Mods & mod menus (`MenyooDX12.dll`, `Kerosene.asi`, `ViceHook.dll`, custom `.asi`/`.dll`)
     let mods_folder = crate::mods::mods_dir(root);
     if !cfg.mods_enabled {
@@ -970,14 +1276,52 @@ fn prepare_wine_prefix(cfg: &AppConfig, tx: &Sender<LogEntry>) {
     }
 }
 
+/// Rotates `logs/play.log` into timestamped history (keeping last 3 runs) like Port-Gellhorn.
+fn rotate_play_logs(logs_dir: &Path) {
+    let play_log = logs_dir.join("play.log");
+    if play_log.is_file() && std::fs::metadata(&play_log).is_ok_and(|m| m.len() > 0) {
+        let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
+        let _ = std::fs::copy(&play_log, logs_dir.join(format!("play-{stamp}.log")));
+    }
+    let mut rotated: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(logs_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            let name = p.file_name()?.to_str()?;
+            if name.starts_with("play-") && name.ends_with(".log") {
+                let mtime = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+                Some((mtime, p))
+            } else {
+                None
+            }
+        })
+        .collect();
+    rotated.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, old) in rotated.into_iter().skip(3) {
+        let _ = std::fs::remove_file(old);
+    }
+}
+
 /// Starts the game through the layer and waits for it to end.
-pub fn launch_game(cfg: AppConfig, running: RunningChild, tx: Sender<LogEntry>) {
+/// Takes a deduplicated pre-play save backup when enabled, rotates logs, supports F10
+/// Restart-to-Apply (`exit code 82`), and sends a `CrashReport` if the session failed.
+pub fn launch_game(
+    cfg: AppConfig,
+    running: RunningChild,
+    tx: Sender<LogEntry>,
+    crash_tx: Sender<Option<CrashReport>>,
+) {
     let exe = cfg.larp_exe();
     if !exe.exists() {
         return push_log(&tx, LogKind::Error, "Compatibility layer is not installed yet.");
     }
     if !cfg.game_found() {
         return push_log(&tx, LogKind::Error, "No game executable found in the selected game folder; set it in Setup.");
+    }
+    if let Some(id) = crate::saves::auto_backup_before_play(&cfg) {
+        push_log(&tx, LogKind::Setup, format!("Auto-backed up saves before play ({id})."));
     }
     write_options(&cfg);
     prepare_wine_prefix(&cfg, &tx);
@@ -1000,72 +1344,93 @@ pub fn launch_game(cfg: AppConfig, running: RunningChild, tx: Sender<LogEntry>) 
         args.push(tok.to_string());
     }
 
-    let mut cmd = if cfg!(target_os = "linux") {
-        let mut c = Command::new(&cfg.linux.wine_binary);
-        c.arg(&exe);
-        c
-    } else {
-        let mut c = Command::new(&exe);
-        apply_no_window(&mut c);
-        c
-    };
-    cmd.current_dir(&cfg.install_dir).args(&args);
-    apply_env(&mut cmd, &cfg);
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-    push_log(&tx, LogKind::Game, format!("Starting the game as {}", cfg.profile.label()));
     let started = Instant::now();
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => return push_log(&tx, LogKind::Error, format!("Could not start: {e}")),
-    };
-    let out = child.stdout.take();
-    let err = child.stderr.take();
-    *running.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
-
     let logs_dir = cfg.install_dir.join("logs");
     let _ = std::fs::create_dir_all(&logs_dir);
-    let file = std::fs::File::create(logs_dir.join("play.log")).ok().map(|f| Arc::new(Mutex::new(f)));
-    let pipe = |r: Option<Box<dyn Read + Send>>, tx: Sender<LogEntry>, file: Option<Arc<Mutex<std::fs::File>>>| {
-        std::thread::spawn(move || {
-            if let Some(r) = r {
-                use std::io::{BufRead, Write};
-                let mut reader = BufReader::new(r);
-                let mut buf = Vec::with_capacity(256);
-                loop {
-                    buf.clear();
-                    match reader.read_until(b'\n', &mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            let line = strip_ansi(
-                                String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']),
-                            );
-                            if let Some(f) = &file {
-                                let _ = writeln!(f.lock().unwrap_or_else(|e| e.into_inner()), "{line}");
+    let mut last_exit_code: Option<i32> = None;
+
+    loop {
+        rotate_play_logs(&logs_dir);
+        let mut cmd = if cfg!(target_os = "linux") {
+            let mut c = Command::new(&cfg.linux.wine_binary);
+            c.arg(&exe);
+            c
+        } else {
+            let mut c = Command::new(&exe);
+            apply_no_window(&mut c);
+            c
+        };
+        cmd.current_dir(&cfg.install_dir).args(&args);
+        apply_env(&mut cmd, &cfg);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        let mode_note = match cfg.safe_mode {
+            1 => " [Safe Mode]",
+            2 => " [Max Compatibility Mode]",
+            _ => "",
+        };
+        push_log(&tx, LogKind::Game, format!("Starting the game as {}{mode_note}", cfg.profile.label()));
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => return push_log(&tx, LogKind::Error, format!("Could not start: {e}")),
+        };
+        let out = child.stdout.take();
+        let err = child.stderr.take();
+        *running.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+
+        let file = std::fs::File::create(logs_dir.join("play.log")).ok().map(|f| Arc::new(Mutex::new(f)));
+        let pipe = |r: Option<Box<dyn Read + Send>>, tx: Sender<LogEntry>, file: Option<Arc<Mutex<std::fs::File>>>| {
+            std::thread::spawn(move || {
+                if let Some(r) = r {
+                    use std::io::{BufRead, Write};
+                    let mut reader = BufReader::new(r);
+                    let mut buf = Vec::with_capacity(256);
+                    loop {
+                        buf.clear();
+                        match reader.read_until(b'\n', &mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let line = strip_ansi(
+                                    String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']),
+                                );
+                                if let Some(f) = &file {
+                                    let _ = writeln!(f.lock().unwrap_or_else(|e| e.into_inner()), "{line}");
+                                }
+                                push_log(&tx, LogKind::Game, line);
                             }
-                            push_log(&tx, LogKind::Game, line);
                         }
                     }
                 }
-            }
-        })
-    };
-    let h1 = pipe(out.map(|o| Box::new(o) as Box<dyn Read + Send>), tx.clone(), file.clone());
-    let h2 = pipe(err.map(|e| Box::new(e) as Box<dyn Read + Send>), tx.clone(), file);
+            })
+        };
+        let h1 = pipe(out.map(|o| Box::new(o) as Box<dyn Read + Send>), tx.clone(), file.clone());
+        let h2 = pipe(err.map(|e| Box::new(e) as Box<dyn Read + Send>), tx.clone(), file);
 
-    loop {
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        let mut slot = running.lock().unwrap_or_else(|e| e.into_inner());
-        match slot.as_mut().map(Child::try_wait) {
-            Some(Ok(None)) => {}
-            _ => {
-                *slot = None;
-                break;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let mut slot = running.lock().unwrap_or_else(|e| e.into_inner());
+            match slot.as_mut().map(Child::try_wait) {
+                Some(Ok(None)) => {}
+                Some(Ok(Some(status))) => {
+                    last_exit_code = status.code();
+                    *slot = None;
+                    break;
+                }
+                _ => {
+                    *slot = None;
+                    break;
+                }
             }
         }
+        let _ = h1.join();
+        let _ = h2.join();
+
+        if last_exit_code == Some(82) {
+            push_log(&tx, LogKind::Setup, "Game requested restart to apply settings (exit 82); relaunching...");
+            continue;
+        }
+        break;
     }
-    let _ = h1.join();
-    let _ = h2.join();
 
     let secs = started.elapsed().as_secs();
     let mut s = load_stats();
@@ -1073,6 +1438,11 @@ pub fn launch_game(cfg: AppConfig, running: RunningChild, tx: Sender<LogEntry>) 
     s.play_secs += secs;
     s.last_played = Some(Local::now().format("%b %d, %H:%M").to_string());
     save_stats(&s);
+    let report = diagnose_run(last_exit_code, &logs_dir.join("play.log"));
+    if let Some(ref r) = report {
+        push_log(&tx, LogKind::Error, format!("Crash/stall detected: {} — {}", r.headline, r.detail));
+    }
+    let _ = crash_tx.send(report);
     push_log(&tx, LogKind::Info, format!("Game closed after {}m {}s.", secs / 60, secs % 60));
 }
 
@@ -1314,9 +1684,9 @@ pub fn create_desktop_shortcut(cfg: &AppConfig) -> Result<PathBuf, String> {
     }
 }
 
-/// Returns per-bucket cache sizes under `<install_dir>/cache/`.
+/// Returns per-bucket cache sizes under the effective cache directory.
 pub fn cache_buckets(cfg: &AppConfig) -> Vec<(&'static str, PathBuf, u64)> {
-    let cache = cfg.install_dir.join("cache");
+    let cache = cfg.effective_cache_dir();
     [
         ("Translated Shaders", "shaders"),
         ("Compiled Pipelines", "pipelines"),
@@ -1331,6 +1701,42 @@ pub fn cache_buckets(cfg: &AppConfig) -> Vec<(&'static str, PathBuf, u64)> {
         (label, p, bytes)
     })
     .collect()
+}
+
+/// Port-Gellhorn goodie: removes superseded driver pipeline folders (`blobs-*`) when multiple
+/// exist in `pipelines/` or `shaders/`, keeping only the newest one. Returns `(removed_dirs, bytes_freed)`.
+pub fn prune_stale_caches(cfg: &AppConfig) -> Result<(usize, u64), String> {
+    let cache = cfg.effective_cache_dir();
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    for sub in ["pipelines", "shaders"] {
+        let dir = cache.join(sub);
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let mut blobs: Vec<(std::time::SystemTime, PathBuf)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                let name = p.file_name()?.to_str()?;
+                if p.is_dir() && name.starts_with("blobs-") {
+                    let mtime = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+                    Some((mtime, p))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if blobs.len() > 1 {
+            blobs.sort_by(|a, b| b.0.cmp(&a.0));
+            for (_, stale) in blobs.into_iter().skip(1) {
+                let sz = dir_size_bytes(&stale);
+                if std::fs::remove_dir_all(&stale).is_ok() {
+                    removed += 1;
+                    freed += sz;
+                }
+            }
+        }
+    }
+    Ok((removed, freed))
 }
 
 fn dir_size_bytes(path: &Path) -> u64 {
@@ -1581,33 +1987,141 @@ pub fn run_nvprofile(cfg: AppConfig, tx: Sender<LogEntry>) {
     }
 }
 
-/// Exports a redacted diagnostic bundle `.zip` containing logs, settings, and launcher config.
-pub fn export_diagnostic_bundle(cfg: &AppConfig, dest: &Path) -> Result<usize, String> {
+/// Scrubs usernames, computer/host names, and local home paths from diagnostic text (Port-Gellhorn privacy scrubber).
+fn scrub_text(raw: &str) -> String {
+    let mut out = raw.to_string();
+    for var in ["HOME", "USERPROFILE"] {
+        if let Ok(val) = std::env::var(var)
+            && val.len() >= 4
+        {
+            out = out.replace(&val, "<HOME>");
+            out = out.replace(&val.replace('\\', "/"), "<HOME>");
+        }
+    }
+    for (var, tag) in [
+        ("USER", "<USER>"),
+        ("USERNAME", "<USER>"),
+        ("COMPUTERNAME", "<HOST>"),
+        ("HOSTNAME", "<HOST>"),
+    ] {
+        if let Ok(val) = std::env::var(var)
+            && val.len() >= 3
+        {
+            out = out.replace(&val, tag);
+        }
+    }
+    out
+}
+
+/// Reads a log file capped to head 64 KiB + tail 512 KiB so multi-megabyte logs stay compact.
+fn read_capped_log(path: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    const HEAD: u64 = 64 * 1024;
+    const TAIL: u64 = 512 * 1024;
+    if len <= HEAD + TAIL {
+        let mut buf = Vec::with_capacity(len as usize);
+        f.read_to_end(&mut buf).ok()?;
+        return Some(String::from_utf8_lossy(&buf).into_owned());
+    }
+    let mut head = vec![0u8; HEAD as usize];
+    let _ = f.read_exact(&mut head);
+    let _ = f.seek(SeekFrom::End(-(TAIL as i64)));
+    let mut tail = vec![0u8; TAIL as usize];
+    let _ = f.read_exact(&mut tail);
+    Some(format!(
+        "{}\n\n... [truncated {} KiB] ...\n\n{}",
+        String::from_utf8_lossy(&head),
+        (len - HEAD - TAIL) / 1024,
+        String::from_utf8_lossy(&tail)
+    ))
+}
+
+/// Exports a deep-scrubbed diagnostic bundle `.zip` containing a structured `report.txt`,
+/// capped & scrubbed rotating run logs, `crashes.log`, settings, and redacted launcher config.
+pub fn export_diagnostic_bundle(
+    cfg: &AppConfig,
+    hw: &crate::system::HardwareInfo,
+    last_crash: Option<&CrashReport>,
+    dest: &Path,
+) -> Result<usize, String> {
     use std::io::Write;
     let file = std::fs::File::create(dest).map_err(|e| format!("Create bundle: {e}"))?;
     let mut zip = zip::ZipWriter::new(file);
     let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     let mut count = 0usize;
 
-    let mut add_file = |zip_name: &str, path: &Path| {
-        if path.is_file()
-            && let Ok(bytes) = std::fs::read(path)
-            && zip.start_file(zip_name, opts).is_ok()
-            && zip.write_all(&bytes).is_ok()
-        {
+    let mut add_text = |zip_name: &str, text: String| {
+        let clean = scrub_text(&text);
+        if zip.start_file(zip_name, opts).is_ok() && zip.write_all(clean.as_bytes()).is_ok() {
             count += 1;
         }
     };
 
-    add_file("play.log", &cfg.install_dir.join("logs").join("play.log"));
-    add_file("stalls.log", &cfg.install_dir.join("data").join("stalls.log"));
-    add_file("options.ini", &cfg.install_dir.join("options.ini"));
-    add_file("VERSION.txt", &cfg.install_dir.join("VERSION"));
+    // Structured hardware + settings + crash summary (Port-Gellhorn report.txt)
+    let mut summary = format!(
+        "Infinite Launcher v{} Diagnostic Report\nGenerated: {}\nOS: {}\nCPU: {} ({} threads, AVX2={})\nGPU: {} ({} MiB VRAM, driver={}, laptop={})\nRAM: {} GB total ({} GB free, {} GB pagefile/swap)\nInstalled Runner: {}\nGame Version: {}\nProfile: {} | Res: {} | FPS Cap: {} | Upscaler: {} ({}) | FG: {} | Safe Mode: {}\n",
+        env!("CARGO_PKG_VERSION"),
+        Local::now().format("%Y-%m-%d %H:%M:%S"),
+        std::env::consts::OS,
+        hw.cpu_name,
+        hw.cpu_threads,
+        hw.avx2,
+        hw.gpu_name,
+        hw.vram_mb,
+        if hw.gpu_driver.is_empty() { "unknown" } else { &hw.gpu_driver },
+        hw.is_laptop_gpu,
+        hw.ram_gb,
+        hw.free_ram_gb,
+        hw.pagefile_total_gb,
+        cfg.installed_version().unwrap_or_else(|| "not installed".into()),
+        cfg.game_version().unwrap_or_else(|| "unknown".into()),
+        cfg.profile.label(),
+        cfg.resolution,
+        cfg.frame_rate,
+        cfg.upscaler,
+        cfg.upscaler_scale,
+        cfg.frame_generation,
+        cfg.safe_mode,
+    );
+    if let Some(c) = last_crash {
+        summary.push_str(&format!(
+            "Last Crash: {} (exit={:?})\nDetail: {}\n",
+            c.headline, c.exit_code, c.detail
+        ));
+    }
+    add_text("report.txt", summary);
+
+    let logs_dir = cfg.install_dir.join("logs");
+    if let Some(txt) = read_capped_log(&logs_dir.join("play.log")) {
+        add_text("play.log", txt);
+    }
+    for entry in std::fs::read_dir(&logs_dir).into_iter().flatten().flatten() {
+        let p = entry.path();
+        if let Some(name) = p.file_name().and_then(|n| n.to_str())
+            && name.starts_with("play-")
+            && name.ends_with(".log")
+            && let Some(txt) = read_capped_log(&p)
+        {
+            add_text(name, txt);
+        }
+    }
+    for (zip_name, path) in [
+        ("crashes.log", cfg.install_dir.join("data").join("crashes.log")),
+        ("stalls.log", cfg.install_dir.join("data").join("stalls.log")),
+        ("options.ini", cfg.install_dir.join("options.ini")),
+        ("VERSION.txt", cfg.install_dir.join("VERSION")),
+    ] {
+        if let Some(txt) = read_capped_log(&path) {
+            add_text(zip_name, txt);
+        }
+    }
     if let Some(tid) = crate::saves::discover_title_id(cfg) {
-        add_file(
-            &format!("{tid}-settings.ini"),
-            &cfg.install_dir.join("data").join(&tid).join("settings.ini"),
-        );
+        let spath = cfg.install_dir.join("data").join(&tid).join("settings.ini");
+        if let Some(txt) = read_capped_log(&spath) {
+            add_text(&format!("{tid}-settings.ini"), txt);
+        }
     }
 
     // Redacted launcher config (never leak github_token)
@@ -1615,11 +2129,8 @@ pub fn export_diagnostic_bundle(cfg: &AppConfig, dest: &Path) -> Result<usize, S
     if !redacted.github_token.is_empty() {
         redacted.github_token = "<REDACTED>".to_string();
     }
-    if let Ok(json) = serde_json::to_string_pretty(&redacted)
-        && zip.start_file("launcher-config-redacted.json", opts).is_ok()
-        && zip.write_all(json.as_bytes()).is_ok()
-    {
-        count += 1;
+    if let Ok(json) = serde_json::to_string_pretty(&redacted) {
+        add_text("launcher-config-redacted.json", json);
     }
 
     zip.finish().map_err(|e| format!("Finalize bundle: {e}"))?;

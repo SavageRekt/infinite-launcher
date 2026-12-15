@@ -10,10 +10,11 @@ use egui::{
     StrokeKind, Ui, Vec2,
 };
 
-use crate::backend::{self, LogEntry, LogKind, ReleaseInfo, RunningChild, Stats};
+use crate::backend::{self, CrashReport, LogEntry, LogKind, ReleaseInfo, RunningChild, Stats};
 use crate::config::{
-    AppConfig, AUTO_ON_OFF, DEFER_LIST_MODES, FP_FOV_VALUES, FRAME_GEN_MODES, FRAME_RATES, Licenses, PerfPreset,
-    Profile, REFLEX_MODES, RESOLUTIONS, TEXTURE_DETAILS, UPSCALER_SCALES, UPSCALERS,
+    ANISOTROPY_VALUES, AppConfig, AUTO_ON_OFF, DEFER_LIST_MODES, FP_FOV_VALUES, FRAME_GEN_MODES, FRAME_RATES,
+    Licenses, NR_SCALES, PerfPreset, Profile, REFLEX_MODES, RESOLUTIONS, RT_HOLD_MODES, TEXTURE_DETAILS,
+    UPSCALER_SCALES, UPSCALERS,
 };
 use crate::mods::{self, ModEntry, ModMenuKind, ModMenuStatus};
 use crate::saves::{self, LiveSaveSummary, SaveBackup};
@@ -28,7 +29,8 @@ struct DiskStateSnapshot {
     installed: bool,
     shaders_ok: bool,
     version: Option<String>,
-    upscalers: [Option<String>; 3],
+    rollback_ver: Option<String>,
+    upscalers: [Option<String>; 6],
     buckets: Option<Vec<(&'static str, PathBuf, u64)>>,
     wine_ok: bool,
 }
@@ -45,6 +47,8 @@ struct SavesSnapshot {
     live_saves: Option<LiveSaveSummary>,
     save_backups: Vec<SaveBackup>,
     standalone_saves: Option<(String, PathBuf)>,
+    has_deleted: bool,
+    achievements: (usize, Vec<(u32, u8)>),
 }
 
 struct StartupSnapshot {
@@ -119,7 +123,7 @@ pub struct LauncherApp {
     pub launcher_update_rx: Receiver<Result<(String, PathBuf), String>>,
     pub launcher_update_status: String,
     pub launcher_restart_exe: Option<PathBuf>,
-    pub upscaler_latest: Arc<Mutex<[Option<String>; 3]>>,
+    pub upscaler_latest: Arc<Mutex<[Option<String>; 6]>>,
     pub bindings_text: String,
     pub budget_text: String,
     pub card_budget_text: String,
@@ -130,15 +134,23 @@ pub struct LauncherApp {
     pub live_saves: Option<LiveSaveSummary>,
     pub save_backups: Vec<SaveBackup>,
     pub standalone_saves: Option<(String, PathBuf)>,
+    pub has_deleted_saves: bool,
+    pub other_port_saves: Vec<(String, String, PathBuf)>,
+    pub achievements: (usize, Vec<(u32, u8)>),
     pub hardware: HardwareInfo,
     pub telemetry: TelemetryTracker,
     pub auto_tune_msg: String,
     pub cached_game_found: bool,
     pub cached_installed: bool,
     pub cached_version: Option<String>,
-    pub cached_upscalers: [Option<String>; 3],
+    pub rollback_version: Option<String>,
+    pub cached_upscalers: [Option<String>; 6],
     pub cached_buckets: Vec<(&'static str, PathBuf, u64)>,
     pub cached_cache_mb: u64,
+    pub crash_tx: Sender<Option<CrashReport>>,
+    pub crash_rx: Receiver<Option<CrashReport>>,
+    pub last_crash: Option<CrashReport>,
+    pub confirm_stop: bool,
     pub proton_tx: Sender<String>,
     pub proton_rx: Receiver<String>,
     pub was_installing: bool,
@@ -512,7 +524,7 @@ impl LauncherApp {
         let launcher_updating = Arc::new(AtomicBool::new(false));
         let launcher_checking = Arc::new(AtomicBool::new(false));
         let (launcher_update_tx, launcher_update_rx) = mpsc::channel();
-        let upscaler_latest: Arc<Mutex<[Option<String>; 3]>> = Arc::new(Mutex::new([None, None, None]));
+        let upscaler_latest: Arc<Mutex<[Option<String>; 6]>> = Arc::new(Mutex::new([None, None, None, None, None, None]));
         let mod_menu_latest: Arc<Mutex<[Option<String>; 2]>> = Arc::new(Mutex::new([None, None]));
         let installing = Arc::new(AtomicBool::new(false));
         let warming_shaders = Arc::new(AtomicBool::new(false));
@@ -601,14 +613,19 @@ impl LauncherApp {
         let (disk_tx, disk_rx) = mpsc::channel();
         let (cache_tx, cache_rx) = mpsc::channel();
         let (saves_tx, saves_rx) = mpsc::channel();
+        let (crash_tx, crash_rx) = mpsc::channel();
         let cached_game_found = config.game_found();
         let cached_installed = config.installed();
         let cached_shaders_ok = config.shader_replace_present();
         let cached_version = config.installed_version();
+        let rollback_version = backend::has_rollback(&config);
         let cached_upscalers = [
             backend::upscaler_version(&config, backend::UpscalerKind::Dlss),
+            backend::upscaler_version(&config, backend::UpscalerKind::DlssRr),
             backend::upscaler_version(&config, backend::UpscalerKind::Fsr),
             backend::upscaler_version(&config, backend::UpscalerKind::Streamline),
+            backend::upscaler_version(&config, backend::UpscalerKind::DlssNrRtx50),
+            backend::upscaler_version(&config, backend::UpscalerKind::DlssNrCompat),
         ];
         let mod_entries = mods::list_mods(&config.install_dir);
         let mod_menu_statuses = [
@@ -665,15 +682,23 @@ impl LauncherApp {
             live_saves: None,
             save_backups: Vec::new(),
             standalone_saves: None,
+            has_deleted_saves: false,
+            other_port_saves: Vec::new(),
+            achievements: (0, Vec::new()),
             hardware: HardwareInfo::placeholder(),
             telemetry: TelemetryTracker::default(),
             auto_tune_msg: String::new(),
             cached_game_found,
             cached_installed,
             cached_version,
+            rollback_version,
             cached_upscalers,
             cached_buckets: Vec::new(),
             cached_cache_mb: 0,
+            crash_tx,
+            crash_rx,
+            last_crash: None,
+            confirm_stop: false,
             proton_tx,
             proton_rx,
             was_installing: false,
@@ -760,10 +785,14 @@ impl LauncherApp {
                 installed: cfg.installed(),
                 shaders_ok: cfg.shader_replace_present(),
                 version: cfg.installed_version(),
+                rollback_ver: backend::has_rollback(&cfg),
                 upscalers: [
                     backend::upscaler_version(&cfg, backend::UpscalerKind::Dlss),
+                    backend::upscaler_version(&cfg, backend::UpscalerKind::DlssRr),
                     backend::upscaler_version(&cfg, backend::UpscalerKind::Fsr),
                     backend::upscaler_version(&cfg, backend::UpscalerKind::Streamline),
+                    backend::upscaler_version(&cfg, backend::UpscalerKind::DlssNrRtx50),
+                    backend::upscaler_version(&cfg, backend::UpscalerKind::DlssNrCompat),
                 ],
                 buckets: None,
                 wine_ok: backend::wine_available(&cfg.linux.wine_binary),
@@ -817,6 +846,8 @@ impl LauncherApp {
                 live_saves: saves::inspect_live_saves(&cfg),
                 save_backups: saves::list_backups(&cfg),
                 standalone_saves: saves::detect_standalone_saves(&cfg),
+                has_deleted: saves::has_deleted_backups(&cfg),
+                achievements: saves::load_achievements(&cfg),
             };
             let _ = tx.send(snap);
             busy.store(false, Ordering::Release);
@@ -885,9 +916,10 @@ impl LauncherApp {
 
     fn start_game(&mut self) {
         self.warming_shaders.store(false, Ordering::Release);
+        self.confirm_stop = false;
         let cfg = self.config.clone();
-        let (child, tx) = (self.running.clone(), self.log_tx.clone());
-        std::thread::spawn(move || backend::launch_game(cfg, child, tx));
+        let (child, tx, crash_tx) = (self.running.clone(), self.log_tx.clone(), self.crash_tx.clone());
+        std::thread::spawn(move || backend::launch_game(cfg, child, tx, crash_tx));
         if self.config.minimize_on_play && !self.exit_on_close {
             self.minimized_for_game = true;
             self.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
@@ -1029,6 +1061,84 @@ impl LauncherApp {
             ui.add_space(8.0);
         }
 
+        // Port-Gellhorn style Post-Crash / Stall Self-Healing Banner
+        if let Some(report) = self.last_crash.clone() {
+            card()
+                .fill(pal.card)
+                .stroke(Stroke::new(1.5_f32, pal.warning))
+                .inner_margin(Margin::symmetric(18, 12))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    let tdr_tag = if report.world_entry_tdr { " [World-Entry TDR]" } else { "" };
+                    ui.label(RichText::new(format!("Last session issue{tdr_tag}: {}", report.headline)).size(14.5).color(pal.warning));
+                    ui.label(RichText::new(&report.detail).size(12.5).color(pal.muted));
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if self.config.safe_mode < report.suggest_safe_mode
+                            && pill(ui, "Apply Safe Mode", true, pal)
+                                .on_hover_text("Disables experimental flags, trims kept mips to 256 MB, and sets AMD RT hold to 300 frames.")
+                                .clicked()
+                        {
+                            self.config.safe_mode = report.suggest_safe_mode.max(1);
+                            self.config.submit_ahead = "off".into();
+                            self.config.hybrid_mem = "off".into();
+                            self.config.driver_bg_low = false;
+                            self.config.async_alloc_reset = false;
+                            self.config.save();
+                            backend::push_log(&self.log_tx, LogKind::Setup, "Safe Mode enabled.");
+                        }
+                        if self.config.safe_mode < 2
+                            && pill(ui, "Max Compat (RT Off + DRED)", false, pal)
+                                .on_hover_text("Also disables ray tracing and enables DRED crash telemetry.")
+                                .clicked()
+                        {
+                            self.config.safe_mode = 2;
+                            self.config.save();
+                            backend::push_log(&self.log_tx, LogKind::Setup, "Max Compatibility Mode enabled (RT Off + DRED).");
+                        }
+                        if pill(ui, "Export Scrubbed Report", false, pal).clicked()
+                            && let Some(dest) = rfd::FileDialog::new()
+                                .set_file_name("infinite-diagnostics.zip")
+                                .add_filter("Zip archive", &["zip"])
+                                .save_file()
+                        {
+                            match backend::export_diagnostic_bundle(&self.config, &self.hardware, Some(&report), &dest) {
+                                Ok(n) => backend::push_log(&self.log_tx, LogKind::Info, format!("Exported {n} scrubbed diagnostic files to {}", dest.display())),
+                                Err(e) => backend::push_log(&self.log_tx, LogKind::Error, format!("Diagnostic export failed: {e}")),
+                            }
+                        }
+                        if pill(ui, "Dismiss", false, pal).clicked() {
+                            self.last_crash = None;
+                        }
+                    });
+                });
+            ui.add_space(8.0);
+        } else if self.config.safe_mode > 0 {
+            card()
+                .fill(pal.card)
+                .stroke(Stroke::new(1.0_f32, pal.warning))
+                .inner_margin(Margin::symmetric(18, 10))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let lbl = if self.config.safe_mode >= 2 {
+                            "Max Compatibility Mode active (RT Off + DRED, experimental flags off)"
+                        } else {
+                            "Safe Mode active (experimental flags off, RT hold 300, kept mips 256 MB)"
+                        };
+                        ui.label(RichText::new(lbl).size(13.0).color(pal.warning));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if pill(ui, "Back to Fast Mode", true, pal).clicked() {
+                                self.config.safe_mode = 0;
+                                self.config.save();
+                                backend::push_log(&self.log_tx, LogKind::Setup, "Returned to normal Fast Mode.");
+                            }
+                        });
+                    });
+                });
+            ui.add_space(8.0);
+        }
+
         let hero = card()
             .fill(pal.card)
             .stroke(Stroke::new(1.0_f32, with_alpha(a, 70)))
@@ -1057,11 +1167,23 @@ impl LauncherApp {
                 ui.horizontal_wrapped(|ui| {
                     if running {
                         let stop_lbl = if self.warming_shaders.load(Ordering::Acquire) { "Stop Warm-Up" } else { "Stop" };
-                        if button(ui, stop_lbl, Look::Danger, 15.0, 44.0, 22, 134.0, pal)
+                        if self.confirm_stop {
+                            if button(ui, "End game now", Look::Danger, 14.0, 44.0, 22, 134.0, pal).clicked() {
+                                self.confirm_stop = false;
+                                backend::stop_game(&self.running, &self.log_tx);
+                            }
+                            if pill(ui, "Keep playing", false, pal).clicked() {
+                                self.confirm_stop = false;
+                            }
+                        } else if button(ui, stop_lbl, Look::Danger, 15.0, 44.0, 22, 134.0, pal)
                             .on_hover_text("Stop the running process.")
                             .clicked()
                         {
-                            backend::stop_game(&self.running, &self.log_tx);
+                            if self.warming_shaders.load(Ordering::Acquire) {
+                                backend::stop_game(&self.running, &self.log_tx);
+                            } else {
+                                self.confirm_stop = true;
+                            }
                         }
                     } else {
                         let clicked = ui
@@ -1330,18 +1452,56 @@ impl LauncherApp {
                             .disk_free_gb
                             .map(|g| format!("  •  {g} GB free"))
                             .unwrap_or_default();
+                        let drv_txt = if self.hardware.gpu_driver.is_empty() {
+                            String::new()
+                        } else {
+                            format!(", drv {}", self.hardware.gpu_driver)
+                        };
+                        let laptop_txt = if self.hardware.is_laptop_gpu { " [Laptop]" } else { "" };
+                        let gver_txt = self
+                            .config
+                            .game_version()
+                            .map(|v| format!("  •  Game v{v}"))
+                            .unwrap_or_default();
                         ui.label(
                             RichText::new(format!(
-                                "{} ({vram_txt})  •  {} ({} threads)  •  {} GB RAM{disk_txt}",
-                                self.hardware.gpu_name, self.hardware.cpu_name, self.hardware.cpu_threads, self.hardware.ram_gb
+                                "{}{laptop_txt} ({vram_txt}{drv_txt})  •  {} ({} threads)  •  {} GB RAM ({} GB free){disk_txt}{gver_txt}",
+                                self.hardware.gpu_name,
+                                self.hardware.cpu_name,
+                                self.hardware.cpu_threads,
+                                self.hardware.ram_gb,
+                                self.hardware.free_ram_gb
                             ))
                             .size(12.0)
                             .color(pal.muted),
                         );
-                        if self.hardware.ram_gb <= 16 && self.hardware.pagefile_total_gb > 0 && self.hardware.pagefile_total_gb < 32 {
+                        if !self.hardware.avx2 {
+                            ui.label(
+                                RichText::new("Warning: AVX2 CPU instructions not detected — Infinite requires an AVX2-capable x86-64 CPU.")
+                                    .size(11.5)
+                                    .color(pal.danger),
+                            );
+                        }
+                        if self.hardware.free_ram_gb > 0 && self.hardware.free_ram_gb < 12 && !self.hardware.top_ram_hogs.is_empty() {
+                            let hogs: Vec<String> = self
+                                .hardware
+                                .top_ram_hogs
+                                .iter()
+                                .map(|(n, mb)| format!("{n} {:.1} GB", *mb as f32 / 1024.0))
+                                .collect();
                             ui.label(
                                 RichText::new(format!(
-                                    "Tip: 16 GB RAM detected with {} GB commit limit — a 32 GB pagefile prevents loading crashes.",
+                                    "Low free RAM ({} GB free) — heavy apps: {}",
+                                    self.hardware.free_ram_gb,
+                                    hogs.join(", ")
+                                ))
+                                .size(11.5)
+                                .color(pal.warning),
+                            );
+                        } else if self.hardware.ram_gb <= 16 && self.hardware.pagefile_total_gb > 0 && self.hardware.pagefile_total_gb < 16 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Tip: 16 GB RAM detected with {} GB pagefile — a 16–32 GB pagefile prevents loading crashes.",
                                     self.hardware.pagefile_total_gb
                                 ))
                                 .size(11.5)
@@ -1352,6 +1512,17 @@ impl LauncherApp {
                                 RichText::new("Tip: Less than 10 GB free on the cache drive — shader warm-up needs headroom.")
                                     .size(11.5)
                                     .color(pal.warning),
+                            );
+                        }
+                        if !self.achievements.1.is_empty() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Offline Achievements: {} unlocked ({} tracked)",
+                                    self.achievements.0,
+                                    self.achievements.1.len()
+                                ))
+                                .size(11.5)
+                                .color(pal.success),
                             );
                         }
                         if !self.telemetry.samples.is_empty() {
@@ -1602,6 +1773,24 @@ impl LauncherApp {
                         .clicked()
                 {
                     self.start_shader_warmup();
+                }
+                if let Some(prev_ver) = self.rollback_version.clone()
+                    && ui.add_enabled_ui(!is_installing, |ui| pill(ui, &format!("Roll back ({prev_ver})"), false, pal).on_hover_text("Instantly restore the previous Infinite runner & shader pack backed up before your last update.")).inner.clicked()
+                {
+                    match backend::rollback_engine(&self.config, &self.log_tx) {
+                        Ok(_) => self.refresh_disk_state(),
+                        Err(e) => backend::push_log(&self.log_tx, LogKind::Error, e),
+                    }
+                }
+                let local_exe = PathBuf::from("/home/lemniscate/Work/infinite/target/x86_64-pc-windows-msvc/release/larp.exe");
+                let local_sr = PathBuf::from("/home/lemniscate/Work/infinite/target/shader-replace");
+                if local_exe.is_file()
+                    && ui.add_enabled_ui(!is_installing, |ui| pill(ui, "Install Local Build (v1.1.0)", false, pal).on_hover_text("Copy your locally compiled Infinite v1.1.0 runner and promoted shaders directly into bin/.")).inner.clicked()
+                {
+                    match backend::install_local_build(&self.config, &local_exe, &local_sr, "v1.1.0-local", &self.log_tx) {
+                        Ok(()) => self.refresh_disk_state(),
+                        Err(e) => backend::push_log(&self.log_tx, LogKind::Error, e),
+                    }
                 }
                 if pill(ui, "Open folder", false, pal).on_hover_text("Open the Infinite runtime install folder.").clicked() {
                     let _ = std::fs::create_dir_all(&self.config.install_dir);
@@ -2071,7 +2260,7 @@ impl LauncherApp {
                     });
 
                 ui.label(RichText::new("HDR / DLSS RR").color(pal.muted))
-                    .on_hover_text("Enable HDR output (LARP_HDR) or NVIDIA DLSS Ray Reconstruction (LARP_DLSS_RR).");
+                    .on_hover_text("Enable HDR output (LARP_HDR) or NVIDIA DLSS Ray Reconstruction (LARP_RR, requires nvngx_dlssd.dll).");
                 ui.horizontal(|ui| {
                     changed |= toggle_switch(ui, &mut self.config.hdr, animated, pal);
                     ui.label(RichText::new("HDR").size(12.5).color(pal.text));
@@ -2079,6 +2268,42 @@ impl LauncherApp {
                     changed |= toggle_switch(ui, &mut self.config.dlss_rr, animated, pal);
                     ui.label(RichText::new("DLSS RR").size(12.5).color(pal.text));
                 });
+                ui.end_row();
+
+                ui.label(RichText::new("DLSS 5 Neural Rendering").color(pal.muted))
+                    .on_hover_text("Experimental VODKA v0.7.3 DLSS 5 Neural Rendering (LARP_NEURAL_RENDERING). Native Windows + RTX 20/30/40/50.");
+                ui.horizontal(|ui| {
+                    changed |= toggle_switch(ui, &mut self.config.dlss_nr, animated, pal);
+                    egui::ComboBox::from_id_salt("gfx_dlss_nr_scale")
+                        .selected_text(&self.config.dlss_nr_scale)
+                        .width(86.0)
+                        .show_ui(ui, |ui| {
+                            for s in NR_SCALES {
+                                if ui.selectable_label(self.config.dlss_nr_scale == s, s).clicked() {
+                                    self.config.dlss_nr_scale = s.to_string();
+                                    changed = true;
+                                }
+                            }
+                        });
+                });
+
+                ui.label(RichText::new("Anisotropy Floor").color(pal.muted))
+                    .on_hover_text("Minimum anisotropic texture filtering floor (LARP_ANISOTROPY, SHADDER v10.0).");
+                let aniso_lbl = ANISOTROPY_VALUES
+                    .iter()
+                    .find(|(k, _)| *k == self.config.anisotropy)
+                    .map_or("Default", |(_, l)| *l);
+                egui::ComboBox::from_id_salt("gfx_aniso")
+                    .selected_text(aniso_lbl)
+                    .width(180.0)
+                    .show_ui(ui, |ui| {
+                        for (k, l) in ANISOTROPY_VALUES {
+                            if ui.selectable_label(self.config.anisotropy == k, l).clicked() {
+                                self.config.anisotropy = k.to_string();
+                                changed = true;
+                            }
+                        }
+                    });
                 ui.end_row();
             });
 
@@ -2099,12 +2324,12 @@ impl LauncherApp {
         ui.add_space(12.0);
         card().fill(pal.card).stroke(Stroke::new(1.0_f32, with_alpha(pal.outline, 130))).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(RichText::new("Infinite v1.0.0 Engine & Pipeline Tuning").size(16.0).color(pal.text));
-            ui.label(RichText::new("Parallel recording, async compute, ReBAR hybrid memory, and off-thread allocator recycling.").size(12.5).color(pal.muted));
+            ui.label(RichText::new("Infinite v1.1.0 Engine & Pipeline Tuning").size(16.0).color(pal.text));
+            ui.label(RichText::new("VODKA v0.7.3 + SHADDER v10.0 + Port-Gellhorn optimizations. Experimental flags stay Off by default to prevent relay stalls.").size(12.5).color(pal.muted));
             ui.add_space(8.0);
             egui::Grid::new("gfx_engine_grid").num_columns(4).spacing([18.0, 12.0]).show(ui, |ui| {
                 ui.label(RichText::new("Deferred thin lists").color(pal.muted))
-                    .on_hover_text("Parallelizes D3D12 command list translation across worker threads (LARP_DEFER_LISTS).");
+                    .on_hover_text("Parallelizes D3D12 command list translation with demand-driven priority (LARP_DEFER_LISTS).");
                 let defer_lbl = DEFER_LIST_MODES.iter().find(|(k, _)| *k == self.config.defer_lists).map_or("On", |(_, l)| *l);
                 egui::ComboBox::from_id_salt("gfx_defer")
                     .selected_text(defer_lbl)
@@ -2118,9 +2343,32 @@ impl LauncherApp {
                         }
                     });
 
-                ui.label(RichText::new("Submit-ahead thread").color(pal.muted))
-                    .on_hover_text("Offloads queue submission & fences onto larp-submit-ahead (LARP_SUBMIT_AHEAD).");
-                let sa_lbl = AUTO_ON_OFF.iter().find(|(k, _)| *k == self.config.submit_ahead).map_or("Auto", |(_, l)| *l);
+                ui.label(RichText::new("Async compute queue").color(pal.muted))
+                    .on_hover_text("Runs console compute work on a dedicated D3D12 COMPUTE queue (LARP_ASYNC_COMPUTE).");
+                ui.horizontal(|ui| {
+                    changed |= toggle_switch(ui, &mut self.config.async_compute, animated, pal);
+                    ui.label(RichText::new(if self.config.async_compute { "On (Recommended)" } else { "Off" }).size(12.5).color(pal.muted));
+                });
+                ui.end_row();
+
+                ui.label(RichText::new("AMD RT world-entry hold").color(pal.muted))
+                    .on_hover_text("Port-Gellhorn TDR guard: holds RT dispatches after load gaps on Radeon (LARP_RT_HOLD_FRAMES).");
+                let rth_lbl = RT_HOLD_MODES.iter().find(|(k, _)| *k == self.config.rt_hold_frames).map_or("Auto", |(_, l)| *l);
+                egui::ComboBox::from_id_salt("gfx_rt_hold")
+                    .selected_text(rth_lbl)
+                    .width(190.0)
+                    .show_ui(ui, |ui| {
+                        for (k, l) in RT_HOLD_MODES {
+                            if ui.selectable_label(self.config.rt_hold_frames == k, l).clicked() {
+                                self.config.rt_hold_frames = k.to_string();
+                                changed = true;
+                            }
+                        }
+                    });
+
+                ui.label(RichText::new("Submit-ahead (Exp)").color(pal.muted))
+                    .on_hover_text("Experimental: offloads queue submissions onto a worker thread (Off recommended to avoid GPU relay stalls).");
+                let sa_lbl = AUTO_ON_OFF.iter().find(|(k, _)| *k == self.config.submit_ahead).map_or("Off", |(_, l)| *l);
                 egui::ComboBox::from_id_salt("gfx_submit_ahead")
                     .selected_text(sa_lbl)
                     .width(180.0)
@@ -2134,9 +2382,9 @@ impl LauncherApp {
                     });
                 ui.end_row();
 
-                ui.label(RichText::new("Hybrid memory (ReBAR)").color(pal.muted))
-                    .on_hover_text("Auto promotes zero-copy GPU_UPLOAD direct writes on native Windows >=16 GB ReBAR GPUs (LARP_HYBRID_MEM).");
-                let hm_lbl = AUTO_ON_OFF.iter().find(|(k, _)| *k == self.config.hybrid_mem).map_or("Auto", |(_, l)| *l);
+                ui.label(RichText::new("Direct ReBAR writes (Exp)").color(pal.muted))
+                    .on_hover_text("Experimental: writes fed heaps directly to ReBAR VRAM (Off recommended to avoid PCIe WC BAR stalls).");
+                let hm_lbl = AUTO_ON_OFF.iter().find(|(k, _)| *k == self.config.hybrid_mem).map_or("Off", |(_, l)| *l);
                 egui::ComboBox::from_id_salt("gfx_hybrid_mem")
                     .selected_text(hm_lbl)
                     .width(190.0)
@@ -2149,21 +2397,32 @@ impl LauncherApp {
                         }
                     });
 
-                ui.label(RichText::new("Async compute queue").color(pal.muted))
-                    .on_hover_text("Runs console compute work on a dedicated D3D12 COMPUTE queue (LARP_ASYNC_COMPUTE).");
+                ui.label(RichText::new("WDDM Residency Priority").color(pal.muted))
+                    .on_hover_text("Port-Gellhorn 4-tier WDDM residency priorities keeping RTs/depth resident over cold textures.");
                 ui.horizontal(|ui| {
-                    changed |= toggle_switch(ui, &mut self.config.async_compute, animated, pal);
-                    ui.label(RichText::new(if self.config.async_compute { "On" } else { "Off" }).size(12.5).color(pal.muted));
+                    changed |= toggle_switch(ui, &mut self.config.residency_priority, animated, pal);
+                    ui.label(RichText::new(if self.config.residency_priority { "On (Recommended)" } else { "Off" }).size(12.5).color(pal.muted));
                 });
                 ui.end_row();
             });
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
-                changed |= toggle_switch(ui, &mut self.config.async_alloc_reset, animated, pal);
-                ui.label(RichText::new("Off-thread command allocator recycler (LARP_ASYNC_ALLOC_RESET)").size(13.0).color(pal.text));
+                changed |= toggle_switch(ui, &mut self.config.record_order, animated, pal);
+                ui.label(RichText::new("Longest-first subrender order (LARP_RECORD_ORDER)").size(13.0).color(pal.text));
                 ui.add_space(14.0);
-                changed |= toggle_switch(ui, &mut self.config.driver_bg_low, animated, pal);
-                ui.label(RichText::new("Low-priority driver background threads (LARP_DRIVER_BG_LOW)").size(13.0).color(pal.text));
+                changed |= toggle_switch(ui, &mut self.config.hair_tile_shadows, animated, pal);
+                ui.label(RichText::new("Sunlit hair tile shadows (LARP_HAIR_TILE_SHADOWS)").size(13.0).color(pal.text));
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                changed |= toggle_switch(ui, &mut self.config.adaptive_mip_limits, animated, pal);
+                ui.label(RichText::new("Adaptive mip limits (LARP_ADAPTIVE_MIP_LIMITS)").size(13.0).color(pal.text));
+                ui.add_space(14.0);
+                changed |= toggle_switch(ui, &mut self.config.scoped_barriers, animated, pal);
+                ui.label(RichText::new("Scoped barriers (Exp)").size(13.0).color(pal.muted));
+                ui.add_space(14.0);
+                changed |= toggle_switch(ui, &mut self.config.batch_detile, animated, pal);
+                ui.label(RichText::new("Batch GPU detile (Exp)").size(13.0).color(pal.muted));
             });
         });
         ui.add_space(10.0);
@@ -2525,6 +2784,54 @@ impl LauncherApp {
                 ui.end_row();
             });
 
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.checkbox(&mut self.config.auto_backup_saves, "Auto-backup saves before Play (SHA-256 deduplicated, keeps last 10)").changed() {
+                    self.config.save();
+                }
+                if self.has_deleted_saves
+                    && pill(ui, "Undo Last Delete", false, pal)
+                        .on_hover_text("Restore the most recently deleted save backup.")
+                        .clicked()
+                {
+                    match saves::undo_last_delete(&self.config) {
+                        Ok(m) => {
+                            self.save_status = m;
+                            self.refresh_saves();
+                        }
+                        Err(e) => self.save_status = e,
+                    }
+                }
+                if pill(ui, "Scan Other Ports for Saves", false, pal)
+                    .on_hover_text("Search common folders for saves from VODKA, Port Gellhorn, LarpCity, CNF, or VIctory.")
+                    .clicked()
+                {
+                    self.other_port_saves = saves::scan_other_ports(&self.config);
+                    if self.other_port_saves.is_empty() {
+                        self.save_status = "No external port saves found.".to_string();
+                    } else {
+                        self.save_status = format!("Found {} external port save folder(s).", self.other_port_saves.len());
+                    }
+                }
+            });
+            if !self.other_port_saves.is_empty() {
+                ui.add_space(6.0);
+                let found = self.other_port_saves.clone();
+                for (label, tid, src) in found {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{label} ({tid}): {}", src.display())).size(12.0).color(pal.accent_a));
+                        if pill(ui, "Import", false, pal).clicked() {
+                            match saves::import_standalone_saves(&self.config, &tid, &src) {
+                                Ok(b) => {
+                                    self.save_status = format!("Imported {label} saves as '{}'.", b.name);
+                                    self.refresh_saves();
+                                }
+                                Err(e) => self.save_status = format!("Import failed: {e}"),
+                            }
+                        }
+                    });
+                }
+            }
             if let Some((tid, src)) = self.standalone_saves.clone() {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -2795,8 +3102,8 @@ impl LauncherApp {
                         .add_filter("Zip archive", &["zip"])
                         .save_file()
                 {
-                    match backend::export_diagnostic_bundle(&self.config, &dest) {
-                        Ok(n) => backend::push_log(&self.log_tx, LogKind::Info, format!("Exported {n} diagnostic files to {}", dest.display())),
+                    match backend::export_diagnostic_bundle(&self.config, &self.hardware, self.last_crash.as_ref(), &dest) {
+                        Ok(n) => backend::push_log(&self.log_tx, LogKind::Info, format!("Exported {n} scrubbed diagnostic files to {}", dest.display())),
                         Err(e) => backend::push_log(&self.log_tx, LogKind::Error, format!("Diagnostic export failed: {e}")),
                     }
                 }
@@ -3208,6 +3515,28 @@ impl LauncherApp {
                         }
                     });
                     ui.end_row();
+                    ui.label("Shader cache folder").on_hover_text("Optional custom LARP_CACHE_DIR (e.g. move cache to another drive or reuse an existing cache). Blank = default.");
+                    ui.horizontal(|ui| {
+                        let mut cs = self.config.cache_dir.to_string_lossy().into_owned();
+                        if ui.add(egui::TextEdit::singleline(&mut cs).hint_text("default (<install>/cache)").desired_width(350.0)).changed() {
+                            self.config.cache_dir = PathBuf::from(cs);
+                            changed = true;
+                            self.refresh_cache_buckets();
+                        }
+                        if pill(ui, "Browse", false, pal).clicked()
+                            && let Some(d) = rfd::FileDialog::new().pick_folder()
+                        {
+                            self.config.cache_dir = d;
+                            changed = true;
+                            self.refresh_cache_buckets();
+                        }
+                        if !self.config.cache_dir.as_os_str().is_empty() && pill(ui, "Default", false, pal).clicked() {
+                            self.config.cache_dir = PathBuf::new();
+                            changed = true;
+                            self.refresh_cache_buckets();
+                        }
+                    });
+                    ui.end_row();
                     ui.label("Release source");
                     changed |= ui.text_edit_singleline(&mut self.config.release_repo).changed();
                     ui.end_row();
@@ -3232,6 +3561,23 @@ impl LauncherApp {
                         let tx = self.log_tx.clone();
                         std::thread::spawn(move || backend::repair_install(cfg, tx));
                         self.tab = Tab::Logs;
+                    }
+                    if pill(ui, "Prune Stale Caches", false, pal)
+                        .on_hover_text("Deletes superseded driver pipeline blob folders while keeping your active shader cache intact.")
+                        .clicked()
+                    {
+                        match backend::prune_stale_caches(&self.config) {
+                            Ok((0, _)) => {
+                                self.shortcut_status = "No stale driver caches found.".to_string();
+                            }
+                            Ok((n, bytes)) => {
+                                let mb = bytes / (1024 * 1024);
+                                self.shortcut_status = format!("Pruned {n} stale cache folder(s) ({mb} MB freed).");
+                                backend::push_log(&self.log_tx, LogKind::Info, self.shortcut_status.clone());
+                                self.refresh_cache_buckets();
+                            }
+                            Err(e) => backend::push_log(&self.log_tx, LogKind::Error, e),
+                        }
                     }
                     if pill(ui, &format!("Clear all caches ({cache_mb} MB)"), false, pal)
                         .on_hover_text("Delete shader, pipeline, and driver caches to fix visual glitches.")
@@ -3415,12 +3761,18 @@ impl eframe::App for LauncherApp {
             self.cached_installed = snap.installed;
             self.cached_shaders_ok = snap.shaders_ok;
             self.cached_version = snap.version;
+            self.rollback_version = snap.rollback_ver;
             self.cached_upscalers = snap.upscalers;
             if let Some(buckets) = snap.buckets {
                 self.cached_cache_mb = buckets.iter().map(|b| b.2).sum::<u64>() / (1024 * 1024);
                 self.cached_buckets = buckets;
             }
             self.wine_ok = snap.wine_ok;
+        }
+        while let Ok(report) = self.crash_rx.try_recv() {
+            self.last_crash = report;
+            self.confirm_stop = false;
+            self.refresh_saves();
         }
         while let Ok(buckets) = self.cache_rx.try_recv() {
             self.cached_cache_mb = buckets.iter().map(|b| b.2).sum::<u64>() / (1024 * 1024);
@@ -3430,6 +3782,8 @@ impl eframe::App for LauncherApp {
             self.live_saves = snap.live_saves;
             self.save_backups = snap.save_backups;
             self.standalone_saves = snap.standalone_saves;
+            self.has_deleted_saves = snap.has_deleted;
+            self.achievements = snap.achievements;
         }
         let now_installing = self.installing.load(Ordering::Acquire);
         if self.was_installing && !now_installing {

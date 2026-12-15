@@ -8,11 +8,16 @@ use crate::config::{AppConfig, PerfPreset};
 pub struct HardwareInfo {
     pub cpu_name: String,
     pub cpu_threads: usize,
+    pub avx2: bool,
     pub ram_gb: u64,
+    pub free_ram_gb: u64,
     pub pagefile_total_gb: u64,
     pub disk_free_gb: Option<u64>,
     pub gpu_name: String,
+    pub gpu_driver: String,
     pub vram_mb: u64,
+    pub is_laptop_gpu: bool,
+    pub top_ram_hogs: Vec<(String, u64)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,21 +55,42 @@ impl HardwareInfo {
         Self {
             cpu_name: format!("{cpu_threads}-thread CPU"),
             cpu_threads,
+            avx2: detect_avx2(),
             ram_gb: 16,
+            free_ram_gb: 16,
             pagefile_total_gb: 0,
             disk_free_gb: None,
             gpu_name: "Detecting GPU...".to_string(),
+            gpu_driver: String::new(),
             vram_mb: 0,
+            is_laptop_gpu: false,
+            top_ram_hogs: Vec::new(),
         }
     }
 
     pub fn detect(install_dir: &Path) -> Self {
         let cpu_threads = std::thread::available_parallelism().map_or(8, |n| n.get());
         let cpu_name = detect_cpu_name().unwrap_or_else(|| format!("{cpu_threads}-thread CPU"));
-        let (ram_gb, pagefile_total_gb) = detect_memory_gb();
+        let avx2 = detect_avx2();
+        let (ram_gb, free_ram_gb, pagefile_total_gb) = detect_memory_gb();
         let disk_free_gb = detect_free_disk_gb(install_dir);
-        let (gpu_name, vram_mb) = detect_gpu();
-        Self { cpu_name, cpu_threads, ram_gb, pagefile_total_gb, disk_free_gb, gpu_name, vram_mb }
+        let (gpu_name, vram_mb, gpu_driver) = detect_gpu();
+        let is_laptop_gpu = looks_like_laptop_gpu(&gpu_name);
+        let top_ram_hogs = detect_top_ram_hogs();
+        Self {
+            cpu_name,
+            cpu_threads,
+            avx2,
+            ram_gb,
+            free_ram_gb,
+            pagefile_total_gb,
+            disk_free_gb,
+            gpu_name,
+            gpu_driver,
+            vram_mb,
+            is_laptop_gpu,
+            top_ram_hogs,
+        }
     }
 
     pub fn readiness(&self) -> ReadinessTier {
@@ -85,7 +111,7 @@ impl HardwareInfo {
         }
     }
 
-    /// Applies optimal Infinite v1.0.0 settings tailored to this machine's detected GPU, CPU & RAM.
+    /// Applies optimal Infinite v1.1.0 settings tailored to this machine's detected GPU, CPU & RAM.
     pub fn apply_auto_tune(&self, cfg: &mut AppConfig) -> String {
         let tier = self.readiness();
         cfg.apply_preset(tier.preset());
@@ -99,22 +125,29 @@ impl HardwareInfo {
         } else {
             cfg.upscaler = "auto".into();
         }
-        cfg.heap_ahead = self.ram_gb >= 24;
+        cfg.heap_ahead = self.ram_gb >= 24 && !self.is_laptop_gpu;
         cfg.descriptor_stripes = if self.cpu_threads >= 12 { 1 } else { 0 };
         cfg.defer_lists = if self.cpu_threads >= 12 { "on".into() } else { "auto".into() };
         cfg.async_compute = true;
-        cfg.submit_ahead = if self.cpu_threads >= 8 { "on".into() } else { "off".into() };
-        cfg.hybrid_mem = "auto".into();
-        cfg.async_alloc_reset = true;
-        cfg.driver_bg_low = self.cpu_threads >= 12;
+        // Keep experimental flags OFF by default (VODKA v0.7.3 & SHADDER v10.0 baseline — avoids 2s relay stalls).
+        cfg.submit_ahead = "off".into();
+        cfg.hybrid_mem = "off".into();
+        cfg.async_alloc_reset = false;
+        cfg.driver_bg_low = false;
+        cfg.residency_priority = true;
+        cfg.record_order = true;
+        cfg.hair_tile_shadows = true;
+        cfg.rt_hold_frames = "auto".into();
         if self.vram_mb > 0 && self.vram_mb <= 8_500 {
             cfg.stream_budget = "2500".into();
         } else {
             cfg.stream_budget = "default".into();
         }
+        let kind_note = if self.is_laptop_gpu { " [Laptop]" } else { "" };
         format!(
-            "Auto-tuned for {} ({} GB RAM, {} threads) -> {}",
+            "Auto-tuned for {}{} ({} GB RAM, {} threads) -> {}",
             self.gpu_name,
+            kind_note,
             self.ram_gb,
             self.cpu_threads,
             tier.label()
@@ -165,24 +198,54 @@ fn detect_cpu_name() -> Option<String> {
     None
 }
 
-fn detect_memory_gb() -> (u64, u64) {
+fn detect_avx2() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
+fn looks_like_laptop_gpu(name: &str) -> bool {
+    let g = name.to_ascii_lowercase();
+    g.contains("laptop")
+        || g.contains("mobile")
+        || g.contains("max-q")
+        || g.contains("7600s")
+        || g.contains("7600m")
+        || g.contains("7700s")
+        || g.contains("6800s")
+        || g.contains("6700s")
+}
+
+/// Returns `(total_ram_gb, available_ram_gb, pagefile_or_swap_gb)`.
+fn detect_memory_gb() -> (u64, u64, u64) {
     #[cfg(target_os = "linux")]
     {
         if let Ok(raw) = std::fs::read_to_string("/proc/meminfo") {
             let mut mem_kb = 0u64;
+            let mut avail_kb = 0u64;
             let mut swap_kb = 0u64;
             for line in raw.lines() {
                 if let Some(rest) = line.strip_prefix("MemTotal:") {
                     mem_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                    avail_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
                 } else if let Some(rest) = line.strip_prefix("SwapTotal:") {
                     swap_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
                 }
             }
             if mem_kb > 0 {
-                return ((mem_kb + 524_288) / 1_048_576, (mem_kb + swap_kb + 524_288) / 1_048_576);
+                let total = (mem_kb + 524_288) / 1_048_576;
+                let avail = (avail_kb + 524_288) / 1_048_576;
+                let swap = (swap_kb + 524_288) / 1_048_576;
+                return (total.max(1), avail, swap);
             }
         }
-        (16, 16)
+        (16, 12, 0)
     }
     #[cfg(target_os = "windows")]
     {
@@ -216,15 +279,78 @@ fn detect_memory_gb() -> (u64, u64) {
         if unsafe { GlobalMemoryStatusEx(&mut st) } != 0 && st.ull_total_phys > 0 {
             let gib = 1024u64 * 1024 * 1024;
             let phys = (st.ull_total_phys + gib / 2) / gib;
-            let pf = (st.ull_total_page_file + gib / 2) / gib;
-            return (phys.max(1), pf.max(phys));
+            let avail = (st.ull_avail_phys + gib / 2) / gib;
+            // Windows reports RAM + pagefile in ullTotalPageFile; subtract physical RAM for true pagefile size.
+            let pf_only = st.ull_total_page_file.saturating_sub(st.ull_total_phys);
+            let pf = (pf_only + gib / 2) / gib;
+            return (phys.max(1), avail, pf);
         }
-        (16, 16)
+        (16, 12, 0)
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
-        (16, 16)
+        (16, 12, 0)
     }
+}
+
+/// Lists the top 4 running processes using >256 MiB RAM (Port-Gellhorn live RAM advisor).
+pub fn detect_top_ram_hogs() -> Vec<(String, u64)> {
+    use std::collections::HashMap;
+    let mut totals: HashMap<String, u64> = HashMap::new();
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for e in entries.flatten() {
+                let name = e.file_name();
+                if !name.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                let p = e.path();
+                let Ok(status) = std::fs::read_to_string(p.join("status")) else { continue };
+                let mut proc_name = String::new();
+                let mut rss_kb = 0u64;
+                for line in status.lines() {
+                    if let Some(v) = line.strip_prefix("Name:") {
+                        proc_name = v.trim().to_string();
+                    } else if let Some(v) = line.strip_prefix("VmRSS:") {
+                        rss_kb = v.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                    }
+                }
+                if !proc_name.is_empty() && rss_kb > 0 {
+                    *totals.entry(proc_name).or_insert(0) += rss_kb / 1024;
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new("tasklist");
+        cmd.args(["/FO", "CSV", "/NH"]);
+        cmd.creation_flags(0x0800_0000);
+        if let Ok(out) = cmd.output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let cols: Vec<&str> = line.split("\",\"").collect();
+                if cols.len() >= 5 {
+                    let name = cols[0].trim_matches('"').trim_end_matches(".exe").to_string();
+                    let mem_digits: String = cols[4].chars().filter(|c| c.is_ascii_digit()).collect();
+                    if let Ok(kb) = mem_digits.parse::<u64>() {
+                        *totals.entry(name).or_insert(0) += kb / 1024;
+                    }
+                }
+            }
+        }
+    }
+    let mut ranked: Vec<(String, u64)> = totals
+        .into_iter()
+        .filter(|(n, mb)| *mb >= 256 && !n.eq_ignore_ascii_case("infinite-launcher") && !n.eq_ignore_ascii_case("larp"))
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+    ranked.truncate(4);
+    ranked
 }
 
 fn detect_free_disk_gb(path: &Path) -> Option<u64> {
@@ -269,10 +395,10 @@ fn detect_free_disk_gb(path: &Path) -> Option<u64> {
     }
 }
 
-fn detect_gpu() -> (String, u64) {
+fn detect_gpu() -> (String, u64, String) {
     // 1. Try nvidia-smi (works on both Linux and Windows with NVIDIA drivers)
     let mut smi = Command::new("nvidia-smi");
-    smi.args(["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"]);
+    smi.args(["--query-gpu=name,memory.total,driver_version", "--format=csv,noheader,nounits"]);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -282,31 +408,97 @@ fn detect_gpu() -> (String, u64) {
         && out.status.success()
     {
         let text = String::from_utf8_lossy(&out.stdout);
-        if let Some(line) = text.lines().next()
-            && let Some((name, mem)) = line.split_once(',')
-        {
-            let vram = mem.trim().parse::<u64>().unwrap_or(0);
-            let clean = name.trim().to_string();
-            if !clean.is_empty() {
-                return (clean, vram);
+        if let Some(line) = text.lines().next() {
+            let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+            if parts.len() >= 2 && !parts[0].is_empty() {
+                let vram = parts[1].parse::<u64>().unwrap_or(0);
+                let drv = parts.get(2).copied().unwrap_or("").to_string();
+                return (parts[0].to_string(), vram, drv);
             }
         }
     }
-    // 2. Linux lspci fallback
-    if cfg!(target_os = "linux")
-        && let Ok(out) = Command::new("lspci").output()
-        && out.status.success()
+    // 2. Windows Display Class Registry fallback (detects AMD Radeon / Intel Arc name, exact VRAM & driver!)
+    #[cfg(target_os = "windows")]
     {
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            if (line.contains("VGA compatible controller") || line.contains("3D controller"))
-                && let Some((_, desc)) = line.split_once(": ")
-            {
-                return (desc.trim().to_string(), 0);
+        use std::os::windows::process::CommandExt;
+        let mut reg = Command::new("reg");
+        reg.args([
+            "query",
+            r"HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}",
+            "/s",
+        ]);
+        reg.creation_flags(0x0800_0000);
+        if let Ok(out) = reg.output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut best: Option<(String, u64, String)> = None;
+            let mut cur_name = String::new();
+            let mut cur_vram = 0u64;
+            let mut cur_drv = String::new();
+            let flush = |best: &mut Option<(String, u64, String)>, n: &str, v: u64, d: &str| {
+                if !n.is_empty()
+                    && !n.to_ascii_lowercase().contains("microsoft basic")
+                    && best.as_ref().is_none_or(|b| v > b.1)
+                {
+                    *best = Some((n.to_string(), v, d.to_string()));
+                }
+            };
+            for line in text.lines() {
+                if line.starts_with("HKEY_") {
+                    flush(&mut best, &cur_name, cur_vram, &cur_drv);
+                    cur_name.clear();
+                    cur_vram = 0;
+                    cur_drv.clear();
+                } else if let Some((_, rhs)) = line.split_once("DriverDesc") {
+                    if let Some((_, val)) = rhs.split_once("REG_SZ") {
+                        cur_name = val.trim().to_string();
+                    }
+                } else if let Some((_, rhs)) = line.split_once("DriverVersion") {
+                    if let Some((_, val)) = rhs.split_once("REG_SZ") {
+                        cur_drv = val.trim().to_string();
+                    }
+                } else if let Some((_, rhs)) = line.split_once("HardwareInformation.qwMemorySize") {
+                    if let Some((_, val)) = rhs.split_once("REG_QWORD") {
+                        if let Ok(bytes) = u64::from_str_radix(val.trim().trim_start_matches("0x"), 16) {
+                            cur_vram = bytes / (1024 * 1024);
+                        }
+                    }
+                }
+            }
+            flush(&mut best, &cur_name, cur_vram, &cur_drv);
+            if let Some(found) = best {
+                return found;
             }
         }
     }
-    ("Discrete GPU (auto)".to_string(), 0)
+    // 3. Linux lspci + DRM sysfs VRAM fallback (AMD/Intel on Linux)
+    if cfg!(target_os = "linux") {
+        let mut sysfs_vram_mb = 0u64;
+        if let Ok(rd) = std::fs::read_dir("/sys/class/drm") {
+            for e in rd.flatten() {
+                let p = e.path().join("device/mem_info_vram_total");
+                if let Ok(raw) = std::fs::read_to_string(p)
+                    && let Ok(bytes) = raw.trim().parse::<u64>()
+                {
+                    sysfs_vram_mb = sysfs_vram_mb.max(bytes / (1024 * 1024));
+                }
+            }
+        }
+        if let Ok(out) = Command::new("lspci").output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if (line.contains("VGA compatible controller") || line.contains("3D controller"))
+                    && let Some((_, desc)) = line.split_once(": ")
+                {
+                    return (desc.trim().to_string(), sysfs_vram_mb, String::new());
+                }
+            }
+        }
+    }
+    ("Discrete GPU (auto)".to_string(), 0, String::new())
 }
 
 #[derive(Debug, Clone, Copy)]
