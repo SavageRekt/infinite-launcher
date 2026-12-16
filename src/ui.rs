@@ -13,8 +13,8 @@ use egui::{
 use crate::backend::{self, CrashReport, LogEntry, LogKind, ReleaseInfo, RunningChild, Stats};
 use crate::config::{
     ANISOTROPY_VALUES, AppConfig, AUTO_ON_OFF, DEFER_LIST_MODES, FP_FOV_VALUES, FRAME_GEN_MODES, FRAME_RATES,
-    Licenses, NR_SCALES, PerfPreset, Profile, REFLEX_MODES, RESOLUTIONS, RT_HOLD_MODES, TEXTURE_DETAILS,
-    UPSCALER_SCALES, UPSCALERS,
+    FRAME_WARP_REACHES, Licenses, NR_SCALES, PerfPreset, Profile, REFLEX_MODES, RESOLUTIONS, RT_HOLD_MODES,
+    SUBRENDER_WORKERS, TEXTURE_DETAILS, UPSCALER_SCALES, UPSCALERS,
 };
 use crate::mods::{self, ModEntry, ModMenuKind, ModMenuStatus};
 use crate::saves::{self, LiveSaveSummary, SaveBackup};
@@ -30,7 +30,7 @@ struct DiskStateSnapshot {
     shaders_ok: bool,
     version: Option<String>,
     rollback_ver: Option<String>,
-    upscalers: [Option<String>; 6],
+    upscalers: [Option<String>; 7],
     buckets: Option<Vec<(&'static str, PathBuf, u64)>>,
     wine_ok: bool,
 }
@@ -123,7 +123,7 @@ pub struct LauncherApp {
     pub launcher_update_rx: Receiver<Result<(String, PathBuf), String>>,
     pub launcher_update_status: String,
     pub launcher_restart_exe: Option<PathBuf>,
-    pub upscaler_latest: Arc<Mutex<[Option<String>; 6]>>,
+    pub upscaler_latest: Arc<Mutex<[Option<String>; 7]>>,
     pub bindings_text: String,
     pub budget_text: String,
     pub card_budget_text: String,
@@ -144,7 +144,7 @@ pub struct LauncherApp {
     pub cached_installed: bool,
     pub cached_version: Option<String>,
     pub rollback_version: Option<String>,
-    pub cached_upscalers: [Option<String>; 6],
+    pub cached_upscalers: [Option<String>; 7],
     pub cached_buckets: Vec<(&'static str, PathBuf, u64)>,
     pub cached_cache_mb: u64,
     pub crash_tx: Sender<Option<CrashReport>>,
@@ -524,7 +524,7 @@ impl LauncherApp {
         let launcher_updating = Arc::new(AtomicBool::new(false));
         let launcher_checking = Arc::new(AtomicBool::new(false));
         let (launcher_update_tx, launcher_update_rx) = mpsc::channel();
-        let upscaler_latest: Arc<Mutex<[Option<String>; 6]>> = Arc::new(Mutex::new([None, None, None, None, None, None]));
+        let upscaler_latest: Arc<Mutex<[Option<String>; 7]>> = Arc::new(Mutex::new([None, None, None, None, None, None, None]));
         let mod_menu_latest: Arc<Mutex<[Option<String>; 2]>> = Arc::new(Mutex::new([None, None]));
         let installing = Arc::new(AtomicBool::new(false));
         let warming_shaders = Arc::new(AtomicBool::new(false));
@@ -578,7 +578,9 @@ impl LauncherApp {
                     ctx.request_repaint();
                 }
                 for (i, kind) in backend::UpscalerKind::ALL.iter().enumerate() {
-                    if let Some(r) = backend::latest_release(kind.repo(), tok.as_deref()) {
+                    if kind.tracks_latest_release()
+                        && let Some(r) = backend::latest_release(kind.repo(), tok.as_deref())
+                    {
                         up_slot.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(r.tag_name);
                         ctx.request_repaint();
                     }
@@ -622,6 +624,7 @@ impl LauncherApp {
         let cached_upscalers = [
             backend::upscaler_version(&config, backend::UpscalerKind::Dlss),
             backend::upscaler_version(&config, backend::UpscalerKind::DlssRr),
+            backend::upscaler_version(&config, backend::UpscalerKind::DlssLateWarp),
             backend::upscaler_version(&config, backend::UpscalerKind::Fsr),
             backend::upscaler_version(&config, backend::UpscalerKind::Streamline),
             backend::upscaler_version(&config, backend::UpscalerKind::DlssNrRtx50),
@@ -789,6 +792,7 @@ impl LauncherApp {
                 upscalers: [
                     backend::upscaler_version(&cfg, backend::UpscalerKind::Dlss),
                     backend::upscaler_version(&cfg, backend::UpscalerKind::DlssRr),
+                    backend::upscaler_version(&cfg, backend::UpscalerKind::DlssLateWarp),
                     backend::upscaler_version(&cfg, backend::UpscalerKind::Fsr),
                     backend::upscaler_version(&cfg, backend::UpscalerKind::Streamline),
                     backend::upscaler_version(&cfg, backend::UpscalerKind::DlssNrRtx50),
@@ -1785,9 +1789,9 @@ impl LauncherApp {
                 let local_exe = PathBuf::from("/home/lemniscate/Work/infinite/target/x86_64-pc-windows-msvc/release/larp.exe");
                 let local_sr = PathBuf::from("/home/lemniscate/Work/infinite/target/shader-replace");
                 if local_exe.is_file()
-                    && ui.add_enabled_ui(!is_installing, |ui| pill(ui, "Install Local Build (v1.1.0)", false, pal).on_hover_text("Copy your locally compiled Infinite v1.1.0 runner and promoted shaders directly into bin/.")).inner.clicked()
+                    && ui.add_enabled_ui(!is_installing, |ui| pill(ui, "Install Local Build (v1.2.0)", false, pal).on_hover_text("Copy your locally compiled Infinite v1.2.0 runner and promoted shaders directly into bin/.")).inner.clicked()
                 {
-                    match backend::install_local_build(&self.config, &local_exe, &local_sr, "v1.1.0-local", &self.log_tx) {
+                    match backend::install_local_build(&self.config, &local_exe, &local_sr, "v1.2.0-local", &self.log_tx) {
                         Ok(()) => self.refresh_disk_state(),
                         Err(e) => backend::push_log(&self.log_tx, LogKind::Error, e),
                     }
@@ -1802,43 +1806,93 @@ impl LauncherApp {
 
         card().fill(pal.card).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(RichText::new("3  Upscaler libraries (optional)").size(16.0).color(pal.text));
-            ui.label(RichText::new("Fetches and updates official NVIDIA DLSS, Streamline, and AMD FSR DLLs directly into bin/.").size(13.0).color(pal.muted));
+            let is_win = cfg!(target_os = "windows");
+            ui.label(RichText::new("3  Upscaler & Runtime Libraries").size(16.0).color(pal.text));
+            let os_name = if is_win { "Windows" } else { "Linux / Proton" };
+            ui.label(
+                RichText::new(format!(
+                    "Hardware-checked for {} ({os_name}). Incompatible runtimes are locked to keep bin/ clean and stable.",
+                    self.hardware.gpu_name
+                ))
+                .size(13.0)
+                .color(pal.muted),
+            );
             ui.add_space(8.0);
             let latest_up = self.upscaler_latest.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let mut need_action = Vec::new();
+            let mut recommended_action = Vec::new();
             for (i, kind) in backend::UpscalerKind::ALL.iter().enumerate() {
+                let suit = self.hardware.runtime_suitability(*kind, &self.config, is_win);
                 let installed_ver = self.cached_upscalers[i].clone();
                 let upstream = latest_up[i].as_deref();
-                let has_update = match (&installed_ver, upstream) {
-                    (Some(have), Some(lat)) => have == "installed" || backend::is_newer(lat, have),
-                    _ => false,
-                };
-                if installed_ver.is_none() || has_update {
-                    need_action.push(*kind);
+                let has_update = suit.is_compatible()
+                    && match (&installed_ver, upstream) {
+                        (Some(have), Some(lat)) => have == "installed" || backend::is_newer(lat, have),
+                        _ => false,
+                    };
+                if suit.is_recommended() && (installed_ver.is_none() || has_update) {
+                    recommended_action.push(*kind);
                 }
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
-                    let dot = match (&installed_ver, has_update) {
-                        (None, _) => pal.muted,
-                        (Some(_), true) => pal.warning,
-                        (Some(_), false) => pal.success,
+                    let dot = if !suit.is_compatible() {
+                        if installed_ver.is_some() { pal.warning } else { with_alpha(pal.muted, 110) }
+                    } else {
+                        match (&installed_ver, has_update) {
+                            (None, _) if suit.is_recommended() => pal.accent_a,
+                            (None, _) => pal.muted,
+                            (Some(_), true) => pal.warning,
+                            (Some(_), false) => pal.success,
+                        }
                     };
                     ui.painter().circle_filled(r.center(), 5.0, dot);
-                    ui.label(RichText::new(kind.label()).size(13.5).color(pal.text));
+                    let label_color = if suit.is_compatible() { pal.text } else { pal.muted };
+                    ui.label(RichText::new(kind.label()).size(13.5).color(label_color));
+                    let (badge_col, badge_bg) = match suit {
+                        crate::system::RuntimeSuitability::Recommended(_) => (pal.success, with_alpha(pal.success, 26)),
+                        crate::system::RuntimeSuitability::Optional(_) => (pal.muted, with_alpha(pal.muted, 24)),
+                        crate::system::RuntimeSuitability::Incompatible(_) => (pal.warning, with_alpha(pal.warning, 24)),
+                    };
+                    Frame::NONE
+                        .fill(badge_bg)
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(suit.reason()).size(11.0).color(badge_col));
+                        });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let btn_text = match (&installed_ver, has_update) {
-                            (None, _) => "Download",
-                            (Some(_), true) => "Update",
-                            (Some(_), false) => "Reinstall",
-                        };
-                        if ui.add_enabled_ui(!is_installing, |ui| pill(ui, btn_text, false, pal)).inner.clicked() {
-                            let cfg = self.config.clone();
-                            let tx = self.log_tx.clone();
-                            let busy = self.installing.clone();
-                            let k = *kind;
-                            std::thread::spawn(move || backend::download_upscalers(cfg, vec![k], tx, busy));
-                            self.tab = Tab::Logs;
+                        if !suit.is_compatible() {
+                            if installed_ver.is_some() {
+                                if ui
+                                    .add_enabled_ui(!is_installing, |ui| {
+                                        pill(ui, "Remove", false, pal)
+                                            .on_hover_text("Remove this incompatible runtime DLL from bin/ to keep your install clean.")
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    backend::remove_upscaler(&self.config, *kind, &self.log_tx);
+                                    self.refresh_disk_state();
+                                }
+                            } else {
+                                ui.add_enabled_ui(false, |ui| {
+                                    pill(ui, "Locked", false, pal)
+                                        .on_disabled_hover_text(format!("Not supported on this system: {}", suit.reason()))
+                                });
+                            }
+                        } else {
+                            let btn_text = match (&installed_ver, has_update) {
+                                (None, _) => "Download",
+                                (Some(_), true) => "Update",
+                                (Some(_), false) => "Reinstall",
+                            };
+                            if ui.add_enabled_ui(!is_installing, |ui| pill(ui, btn_text, false, pal)).inner.clicked() {
+                                let cfg = self.config.clone();
+                                let tx = self.log_tx.clone();
+                                let busy = self.installing.clone();
+                                let k = *kind;
+                                std::thread::spawn(move || backend::download_upscalers(cfg, vec![k], tx, busy));
+                                self.tab = Tab::Logs;
+                            }
                         }
                         if let Some(have) = &installed_ver {
                             let status = if let Some(lat) = upstream && has_update {
@@ -1846,7 +1900,8 @@ impl LauncherApp {
                             } else {
                                 have.clone()
                             };
-                            ui.label(RichText::new(status).size(12.5).color(if has_update { pal.warning } else { pal.success }));
+                            let col = if !suit.is_compatible() || has_update { pal.warning } else { pal.success };
+                            ui.label(RichText::new(status).size(12.5).color(col));
                         }
                     });
                 });
@@ -1854,13 +1909,19 @@ impl LauncherApp {
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if !need_action.is_empty()
-                    && ui.add_enabled_ui(!is_installing, |ui| pill(ui, "Download / Update all", true, pal)).inner.clicked()
+                if !recommended_action.is_empty()
+                    && ui
+                        .add_enabled_ui(!is_installing, |ui| {
+                            pill(ui, "Download / Update Recommended", true, pal)
+                                .on_hover_text("Installs only the recommended runtimes verified for your GPU and OS.")
+                        })
+                        .inner
+                        .clicked()
                 {
                     let cfg = self.config.clone();
                     let tx = self.log_tx.clone();
                     let busy = self.installing.clone();
-                    std::thread::spawn(move || backend::download_upscalers(cfg, need_action, tx, busy));
+                    std::thread::spawn(move || backend::download_upscalers(cfg, recommended_action, tx, busy));
                     self.tab = Tab::Logs;
                 }
                 if pill(ui, "Check updates", false, pal).clicked() {
@@ -1870,7 +1931,9 @@ impl LauncherApp {
                     std::thread::spawn(move || {
                         let tok = backend::resolve_token(&tok_cfg);
                         for (i, kind) in backend::UpscalerKind::ALL.iter().enumerate() {
-                            if let Some(r) = backend::latest_release(kind.repo(), tok.as_deref()) {
+                            if kind.tracks_latest_release()
+                                && let Some(r) = backend::latest_release(kind.repo(), tok.as_deref())
+                            {
                                 up_slot.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(r.tag_name.clone());
                                 backend::push_log(&tx, LogKind::Info, format!("{} latest: {}", kind.label(), r.tag_name));
                             }
@@ -2259,33 +2322,70 @@ impl LauncherApp {
                         }
                     });
 
+                let is_win = cfg!(target_os = "windows");
+                let rr_ok = self.hardware.runtime_suitability(backend::UpscalerKind::DlssRr, &self.config, is_win).is_compatible();
+                let nr_ok = self.hardware.runtime_suitability(backend::UpscalerKind::DlssNrRtx50, &self.config, is_win).is_compatible()
+                    || self.hardware.runtime_suitability(backend::UpscalerKind::DlssNrCompat, &self.config, is_win).is_compatible();
+                let fw_ok = self.hardware.runtime_suitability(backend::UpscalerKind::DlssLateWarp, &self.config, is_win).is_compatible();
+
                 ui.label(RichText::new("HDR / DLSS RR").color(pal.muted))
                     .on_hover_text("Enable HDR output (LARP_HDR) or NVIDIA DLSS Ray Reconstruction (LARP_RR, requires nvngx_dlssd.dll).");
                 ui.horizontal(|ui| {
                     changed |= toggle_switch(ui, &mut self.config.hdr, animated, pal);
                     ui.label(RichText::new("HDR").size(12.5).color(pal.text));
                     ui.add_space(8.0);
-                    changed |= toggle_switch(ui, &mut self.config.dlss_rr, animated, pal);
-                    ui.label(RichText::new("DLSS RR").size(12.5).color(pal.text));
+                    ui.add_enabled_ui(rr_ok, |ui| {
+                        changed |= toggle_switch(ui, &mut self.config.dlss_rr, animated, pal);
+                        ui.label(RichText::new("DLSS RR").size(12.5).color(if rr_ok { pal.text } else { pal.muted }));
+                    });
                 });
                 ui.end_row();
 
                 ui.label(RichText::new("DLSS 5 Neural Rendering").color(pal.muted))
-                    .on_hover_text("Experimental VODKA v0.7.3 DLSS 5 Neural Rendering (LARP_NEURAL_RENDERING). Native Windows + RTX 20/30/40/50.");
+                    .on_hover_text("Experimental VODKA v0.7.5 DLSS 5 Neural Rendering (LARP_NEURAL_RENDERING). Native Windows + RTX 20/30/40/50 & workstation RTX. Includes 25% scale.");
                 ui.horizontal(|ui| {
-                    changed |= toggle_switch(ui, &mut self.config.dlss_nr, animated, pal);
-                    egui::ComboBox::from_id_salt("gfx_dlss_nr_scale")
-                        .selected_text(&self.config.dlss_nr_scale)
-                        .width(86.0)
-                        .show_ui(ui, |ui| {
-                            for s in NR_SCALES {
-                                if ui.selectable_label(self.config.dlss_nr_scale == s, s).clicked() {
-                                    self.config.dlss_nr_scale = s.to_string();
-                                    changed = true;
+                    ui.add_enabled_ui(nr_ok, |ui| {
+                        changed |= toggle_switch(ui, &mut self.config.dlss_nr, animated, pal);
+                        egui::ComboBox::from_id_salt("gfx_dlss_nr_scale")
+                            .selected_text(&self.config.dlss_nr_scale)
+                            .width(74.0)
+                            .show_ui(ui, |ui| {
+                                for s in NR_SCALES {
+                                    if ui.selectable_label(self.config.dlss_nr_scale == s, s).clicked() {
+                                        self.config.dlss_nr_scale = s.to_string();
+                                        changed = true;
+                                    }
                                 }
-                            }
-                        });
+                            });
+                    });
+                    if !nr_ok {
+                        ui.label(RichText::new(if !is_win { "Win only" } else { "RTX only" }).size(11.0).color(pal.warning));
+                    }
                 });
+
+                ui.label(RichText::new("Reflex 2 Frame Warp").color(pal.muted))
+                    .on_hover_text("Experimental VODKA v0.7.5 Reflex 2 Frame Warp (LARP_FRAME_WARP) + reach (LARP_FRAME_WARP_MAX_DEG). Native Windows + RTX + nvngx_latewarp.dll + upscaler. Works with DLSS FG (not FSR/XeSS FG).");
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(fw_ok, |ui| {
+                        changed |= toggle_switch(ui, &mut self.config.frame_warp, animated, pal);
+                        let reach_lbl = format!("{}°", self.config.frame_warp_reach);
+                        egui::ComboBox::from_id_salt("gfx_frame_warp_reach")
+                            .selected_text(reach_lbl)
+                            .width(74.0)
+                            .show_ui(ui, |ui| {
+                                for r in FRAME_WARP_REACHES {
+                                    if ui.selectable_label(self.config.frame_warp_reach == r, format!("{r}°")).clicked() {
+                                        self.config.frame_warp_reach = r.to_string();
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    });
+                    if !fw_ok {
+                        ui.label(RichText::new(if !is_win { "Win only" } else { "RTX only" }).size(11.0).color(pal.warning));
+                    }
+                });
+                ui.end_row();
 
                 ui.label(RichText::new("Anisotropy Floor").color(pal.muted))
                     .on_hover_text("Minimum anisotropic texture filtering floor (LARP_ANISOTROPY, SHADDER v10.0).");
@@ -2304,6 +2404,13 @@ impl LauncherApp {
                             }
                         }
                     });
+
+                ui.label(RichText::new("Free-Roam Rain Fix").color(pal.muted))
+                    .on_hover_text("Opt-in VODKA v0.7.4 Rain Fix (LARP_RAIN_FIX): restores free-roam rainfall with zero-syscall MappedCache while preserving scripted mission/cutscene weather. Also live in F10.");
+                ui.horizontal(|ui| {
+                    changed |= toggle_switch(ui, &mut self.config.rain_fix, animated, pal);
+                    ui.label(RichText::new(if self.config.rain_fix { "On (Free-Roam)" } else { "Off (Stock)" }).size(12.5).color(pal.muted));
+                });
                 ui.end_row();
             });
 
@@ -2324,8 +2431,8 @@ impl LauncherApp {
         ui.add_space(12.0);
         card().fill(pal.card).stroke(Stroke::new(1.0_f32, with_alpha(pal.outline, 130))).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(RichText::new("Infinite v1.1.0 Engine & Pipeline Tuning").size(16.0).color(pal.text));
-            ui.label(RichText::new("VODKA v0.7.3 + SHADDER v10.0 + Port-Gellhorn optimizations. Experimental flags stay Off by default to prevent relay stalls.").size(12.5).color(pal.muted));
+            ui.label(RichText::new("Infinite v1.2.0 Engine & Pipeline Tuning").size(16.0).color(pal.text));
+            ui.label(RichText::new("VODKA v0.7.5 + SHADDER v10.0 + Port-Gellhorn optimizations. Experimental flags stay Off by default to prevent relay stalls.").size(12.5).color(pal.muted));
             ui.add_space(8.0);
             egui::Grid::new("gfx_engine_grid").num_columns(4).spacing([18.0, 12.0]).show(ui, |ui| {
                 ui.label(RichText::new("Deferred thin lists").color(pal.muted))
@@ -2404,11 +2511,32 @@ impl LauncherApp {
                     ui.label(RichText::new(if self.config.residency_priority { "On (Recommended)" } else { "Off" }).size(12.5).color(pal.muted));
                 });
                 ui.end_row();
+
+                ui.label(RichText::new("Subrender workers").color(pal.muted))
+                    .on_hover_text("Recording thread count (LARP_SUBRENDER_WORKERS). Auto scales cleanly to your CPU threads (6 on <=12T, 7 on 14T, 8 on >=16T).");
+                let sw_lbl = SUBRENDER_WORKERS
+                    .iter()
+                    .find(|(k, _)| *k == self.config.subrender_workers)
+                    .map_or("Auto (CPU-aware)", |(_, l)| *l);
+                egui::ComboBox::from_id_salt("gfx_subrender_workers")
+                    .selected_text(sw_lbl)
+                    .width(190.0)
+                    .show_ui(ui, |ui| {
+                        for (k, l) in SUBRENDER_WORKERS {
+                            if ui.selectable_label(self.config.subrender_workers == k, l).clicked() {
+                                self.config.subrender_workers = k;
+                                changed = true;
+                            }
+                        }
+                    });
+                ui.label("");
+                ui.label("");
+                ui.end_row();
             });
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
                 changed |= toggle_switch(ui, &mut self.config.record_order, animated, pal);
-                ui.label(RichText::new("Longest-first subrender order (LARP_RECORD_ORDER)").size(13.0).color(pal.text));
+                ui.label(RichText::new("Dynamic LPT + 4-way Lighting & P11 split (LARP_SUBRENDER_LPT)").size(13.0).color(pal.text));
                 ui.add_space(14.0);
                 changed |= toggle_switch(ui, &mut self.config.hair_tile_shadows, animated, pal);
                 ui.label(RichText::new("Sunlit hair tile shadows (LARP_HAIR_TILE_SHADOWS)").size(13.0).color(pal.text));

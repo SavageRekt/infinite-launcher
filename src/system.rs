@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::process::Command;
 
+use crate::backend::UpscalerKind;
 use crate::config::{AppConfig, PerfPreset};
 
 #[derive(Debug, Clone)]
@@ -18,6 +19,40 @@ pub struct HardwareInfo {
     pub vram_mb: u64,
     pub is_laptop_gpu: bool,
     pub top_ram_hogs: Vec<(String, u64)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuProfile {
+    NvidiaRtx50,
+    NvidiaRtx40,
+    NvidiaRtx2030,
+    NvidiaGtx,
+    AmdRadeon,
+    IntelArc,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeSuitability {
+    Recommended(&'static str),
+    Optional(&'static str),
+    Incompatible(&'static str),
+}
+
+impl RuntimeSuitability {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Recommended(r) | Self::Optional(r) | Self::Incompatible(r) => r,
+        }
+    }
+
+    pub fn is_recommended(self) -> bool {
+        matches!(self, Self::Recommended(_))
+    }
+
+    pub fn is_compatible(self) -> bool {
+        !matches!(self, Self::Incompatible(_))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +128,121 @@ impl HardwareInfo {
         }
     }
 
+    pub fn gpu_profile(&self) -> GpuProfile {
+        classify_gpu(&self.gpu_name)
+    }
+
+    pub fn nvidia_driver_version(&self) -> Option<(u32, u32)> {
+        parse_driver_major_minor(&self.gpu_driver)
+    }
+
+    /// Evaluates whether an upscaler/runtime library belongs on this machine's
+    /// GPU, driver, OS, and active config. Never blocks unrecognized GPUs.
+    pub fn runtime_suitability(
+        &self,
+        kind: UpscalerKind,
+        cfg: &AppConfig,
+        is_windows: bool,
+    ) -> RuntimeSuitability {
+        use GpuProfile::*;
+        use RuntimeSuitability::*;
+        let gpu = self.gpu_profile();
+        match kind {
+            UpscalerKind::Dlss => match gpu {
+                NvidiaRtx50 | NvidiaRtx40 | NvidiaRtx2030 => Recommended("Recommended for RTX"),
+                NvidiaGtx => Incompatible("Requires NVIDIA RTX"),
+                AmdRadeon | IntelArc => Incompatible("NVIDIA RTX only"),
+                Unknown => Optional("NVIDIA RTX"),
+            },
+            UpscalerKind::DlssRr => match gpu {
+                NvidiaRtx50 | NvidiaRtx40 | NvidiaRtx2030 => {
+                    if cfg.dlss_rr || self.vram_mb >= 10_000 || self.vram_mb == 0 {
+                        Recommended("Recommended for RTX")
+                    } else {
+                        Optional("Optional (uses extra VRAM)")
+                    }
+                }
+                NvidiaGtx => Incompatible("Requires NVIDIA RTX"),
+                AmdRadeon | IntelArc => Incompatible("NVIDIA RTX only"),
+                Unknown => Optional("NVIDIA RTX"),
+            },
+            UpscalerKind::Streamline => match gpu {
+                NvidiaRtx50 | NvidiaRtx40 => Recommended("Recommended (DLSS FG + Reflex)"),
+                NvidiaRtx2030 => Optional("Optional (Reflex; FG needs RTX 40+)"),
+                NvidiaGtx => Incompatible("Requires NVIDIA RTX"),
+                AmdRadeon | IntelArc => Incompatible("NVIDIA RTX only"),
+                Unknown => Optional("NVIDIA RTX"),
+            },
+            UpscalerKind::DlssLateWarp => {
+                if !is_windows {
+                    return Incompatible("Native Windows only");
+                }
+                match gpu {
+                    NvidiaRtx50 | NvidiaRtx40 | NvidiaRtx2030 => {
+                        if cfg.frame_warp {
+                            Recommended("Required for Frame Warp")
+                        } else {
+                            Optional("Optional (Reflex 2 Frame Warp)")
+                        }
+                    }
+                    NvidiaGtx => Incompatible("Requires NVIDIA RTX"),
+                    AmdRadeon | IntelArc => Incompatible("NVIDIA RTX only"),
+                    Unknown => Optional("Windows + NVIDIA RTX"),
+                }
+            }
+            UpscalerKind::Fsr => match gpu {
+                AmdRadeon | IntelArc | NvidiaGtx => Recommended("Recommended for your GPU"),
+                NvidiaRtx50 | NvidiaRtx40 | NvidiaRtx2030 => {
+                    if cfg.upscaler == "fsr" {
+                        Recommended("Selected upscaler")
+                    } else {
+                        Optional("Optional (DLSS preferred on RTX)")
+                    }
+                }
+                Unknown => Optional("Any DX12 GPU"),
+            },
+            UpscalerKind::DlssNrRtx50 => {
+                if !is_windows {
+                    return Incompatible("Native Windows + RTX 50 only");
+                }
+                match gpu {
+                    NvidiaRtx50 => {
+                        if cfg.dlss_nr {
+                            Recommended("Required for DLSS 5 (RTX 50)")
+                        } else {
+                            Optional("Optional (Experimental DLSS 5)")
+                        }
+                    }
+                    NvidiaRtx40 | NvidiaRtx2030 => Incompatible("RTX 50 only (use openNR below)"),
+                    NvidiaGtx | AmdRadeon | IntelArc => Incompatible("RTX 50 only"),
+                    Unknown => Optional("Windows + RTX 50"),
+                }
+            }
+            UpscalerKind::DlssNrCompat => {
+                if !is_windows {
+                    return Incompatible("Native Windows + RTX 20/30/40 only");
+                }
+                match gpu {
+                    NvidiaRtx40 | NvidiaRtx2030 => {
+                        if let Some(drv) = self.nvidia_driver_version()
+                            && drv < (610, 88)
+                        {
+                            return Incompatible("Requires NVIDIA driver 610.88+");
+                        }
+                        if cfg.dlss_nr {
+                            Recommended("Required for DLSS 5 (RTX 20–40)")
+                        } else {
+                            Optional("Optional (Experimental DLSS 5)")
+                        }
+                    }
+                    NvidiaRtx50 => Incompatible("RTX 20/30/40 only (use RTX 50 signed)"),
+                    NvidiaGtx | AmdRadeon | IntelArc => Incompatible("NVIDIA RTX 20/30/40 only"),
+                    Unknown => Optional("Windows + RTX 20/30/40"),
+                }
+            }
+        }
+    }
+
     pub fn readiness(&self) -> ReadinessTier {
         let g = self.gpu_name.to_ascii_lowercase();
         let high_end_name = g.contains("4090")
@@ -111,7 +261,7 @@ impl HardwareInfo {
         }
     }
 
-    /// Applies optimal Infinite v1.1.0 settings tailored to this machine's detected GPU, CPU & RAM.
+    /// Applies optimal Infinite v1.2.0 settings tailored to this machine's detected GPU, CPU & RAM.
     pub fn apply_auto_tune(&self, cfg: &mut AppConfig) -> String {
         let tier = self.readiness();
         cfg.apply_preset(tier.preset());
@@ -129,11 +279,12 @@ impl HardwareInfo {
         cfg.descriptor_stripes = if self.cpu_threads >= 12 { 1 } else { 0 };
         cfg.defer_lists = if self.cpu_threads >= 12 { "on".into() } else { "auto".into() };
         cfg.async_compute = true;
-        // Keep experimental flags OFF by default (VODKA v0.7.3 & SHADDER v10.0 baseline — avoids 2s relay stalls).
+        // Keep experimental flags OFF by default (VODKA v0.7.5 + SHADDER v10.0 baseline — avoids 2s relay stalls).
         cfg.submit_ahead = "off".into();
         cfg.hybrid_mem = "off".into();
         cfg.async_alloc_reset = false;
         cfg.driver_bg_low = false;
+        cfg.subrender_workers = 0;
         cfg.residency_priority = true;
         cfg.record_order = true;
         cfg.hair_tile_shadows = true;
@@ -591,14 +742,135 @@ fn parse_fps_line(line: &str) -> Option<FrameSample> {
     None
 }
 
+fn classify_gpu(name: &str) -> GpuProfile {
+    let g = name.to_ascii_lowercase();
+    if g.is_empty() || g.contains("detecting") || g.contains("unknown") {
+        return GpuProfile::Unknown;
+    }
+    if g.contains("radeon") || g.contains("amd ") || g.starts_with("amd") || g.contains(" rx ") {
+        return GpuProfile::AmdRadeon;
+    }
+    if g.contains("intel") || g.contains("arc ") || g.contains("iris") || g.contains("uhd graphics") {
+        return GpuProfile::IntelArc;
+    }
+    let is_nvidia = g.contains("nvidia")
+        || g.contains("geforce")
+        || g.contains("rtx")
+        || g.contains("gtx")
+        || g.contains("quadro")
+        || g.contains("titan");
+    if !is_nvidia {
+        return GpuProfile::Unknown;
+    }
+    if g.contains("rtx") {
+        // Blackwell consumer + workstation (RTX 5050..5090, RTX PRO Blackwell)
+        let is_50 = g.contains("blackwell")
+            || g.contains(" 5090")
+            || g.contains(" 5080")
+            || g.contains(" 5070")
+            || g.contains(" 5060")
+            || g.contains(" 5050")
+            || g.contains("rtx 50");
+        if is_50 {
+            return GpuProfile::NvidiaRtx50;
+        }
+        // Ada consumer + workstation (RTX 4050..4090, RTX *000 Ada)
+        let is_40 = g.contains("ada")
+            || g.contains(" 4090")
+            || g.contains(" 4080")
+            || g.contains(" 4070")
+            || g.contains(" 4060")
+            || g.contains(" 4050")
+            || g.contains("rtx 40");
+        if is_40 {
+            return GpuProfile::NvidiaRtx40;
+        }
+        // Turing / Ampere consumer + workstation (RTX 20xx / 30xx / Axxxx / Quadro RTX / Titan RTX)
+        return GpuProfile::NvidiaRtx2030;
+    }
+    GpuProfile::NvidiaGtx
+}
+
+fn parse_driver_major_minor(driver: &str) -> Option<(u32, u32)> {
+    let mut parts = driver.trim().split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor: u32 = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fake_hw(gpu: &str, vram_mb: u64, driver: &str) -> HardwareInfo {
+        HardwareInfo {
+            gpu_name: gpu.into(),
+            vram_mb,
+            gpu_driver: driver.into(),
+            ..HardwareInfo::placeholder()
+        }
+    }
 
     #[test]
     fn parses_fps_telemetry_line() {
         let s = parse_fps_line("Infinite v0.6.0 | 60 fps 16.7 ms/frame 19 draws/frame").unwrap();
         assert!((s.fps - 60.0).abs() < 0.01);
         assert!((s.ms - 16.7).abs() < 0.05);
+    }
+
+    #[test]
+    fn classifies_gpu_generations_accurately() {
+        assert_eq!(classify_gpu("NVIDIA GeForce RTX 5090"), GpuProfile::NvidiaRtx50);
+        assert_eq!(classify_gpu("NVIDIA RTX PRO 6000 Blackwell"), GpuProfile::NvidiaRtx50);
+        assert_eq!(classify_gpu("NVIDIA GeForce RTX 4090"), GpuProfile::NvidiaRtx40);
+        assert_eq!(classify_gpu("NVIDIA RTX 6000 Ada Generation"), GpuProfile::NvidiaRtx40);
+        assert_eq!(classify_gpu("NVIDIA GeForce RTX 3070"), GpuProfile::NvidiaRtx2030);
+        assert_eq!(classify_gpu("NVIDIA GeForce RTX 2080 Ti"), GpuProfile::NvidiaRtx2030);
+        assert_eq!(classify_gpu("NVIDIA GeForce GTX 1080 Ti"), GpuProfile::NvidiaGtx);
+        assert_eq!(classify_gpu("AMD Radeon RX 7900 XTX"), GpuProfile::AmdRadeon);
+        assert_eq!(classify_gpu("Intel Arc B580"), GpuProfile::IntelArc);
+        assert_eq!(classify_gpu("Detecting GPU..."), GpuProfile::Unknown);
+    }
+
+    #[test]
+    fn runtime_suitability_enforces_gpu_and_os_integrity() {
+        let cfg = AppConfig::default();
+
+        // RTX 4090 on Linux
+        let rtx4090 = fake_hw("NVIDIA GeForce RTX 4090", 24564, "620.85.02");
+        assert!(rtx4090.runtime_suitability(UpscalerKind::Dlss, &cfg, false).is_recommended());
+        assert!(rtx4090.runtime_suitability(UpscalerKind::DlssRr, &cfg, false).is_recommended());
+        assert!(rtx4090.runtime_suitability(UpscalerKind::Streamline, &cfg, false).is_recommended());
+        assert!(!rtx4090.runtime_suitability(UpscalerKind::Fsr, &cfg, false).is_recommended());
+        assert!(rtx4090.runtime_suitability(UpscalerKind::Fsr, &cfg, false).is_compatible());
+        assert!(!rtx4090.runtime_suitability(UpscalerKind::DlssLateWarp, &cfg, false).is_compatible());
+        assert!(!rtx4090.runtime_suitability(UpscalerKind::DlssNrRtx50, &cfg, false).is_compatible());
+        assert!(!rtx4090.runtime_suitability(UpscalerKind::DlssNrCompat, &cfg, false).is_compatible());
+
+        // RTX 4090 on Windows (driver 620.85)
+        assert!(rtx4090.runtime_suitability(UpscalerKind::DlssLateWarp, &cfg, true).is_compatible());
+        assert!(!rtx4090.runtime_suitability(UpscalerKind::DlssNrRtx50, &cfg, true).is_compatible());
+        assert!(rtx4090.runtime_suitability(UpscalerKind::DlssNrCompat, &cfg, true).is_compatible());
+
+        // Enabling Frame Warp auto-recommends LateWarp on Windows RTX
+        let fw_cfg = AppConfig { frame_warp: true, ..AppConfig::default() };
+        assert!(rtx4090.runtime_suitability(UpscalerKind::DlssLateWarp, &fw_cfg, true).is_recommended());
+
+        // RTX 4090 on Windows with old driver blocks openNR
+        let old_drv = fake_hw("NVIDIA GeForce RTX 4090", 24564, "572.16");
+        assert!(!old_drv.runtime_suitability(UpscalerKind::DlssNrCompat, &cfg, true).is_compatible());
+
+        // RTX 5090 on Windows allows signed NR, blocks openNR
+        let rtx5090 = fake_hw("NVIDIA GeForce RTX 5090", 32768, "620.85");
+        assert!(rtx5090.runtime_suitability(UpscalerKind::DlssNrRtx50, &cfg, true).is_compatible());
+        assert!(!rtx5090.runtime_suitability(UpscalerKind::DlssNrCompat, &cfg, true).is_compatible());
+
+        // AMD Radeon recommends FSR and blocks all NVIDIA DLLs
+        let amd = fake_hw("AMD Radeon RX 7900 XTX", 24576, "25.3.1");
+        assert!(amd.runtime_suitability(UpscalerKind::Fsr, &cfg, true).is_recommended());
+        assert!(!amd.runtime_suitability(UpscalerKind::Dlss, &cfg, true).is_compatible());
+        assert!(!amd.runtime_suitability(UpscalerKind::DlssRr, &cfg, true).is_compatible());
+        assert!(!amd.runtime_suitability(UpscalerKind::Streamline, &cfg, true).is_compatible());
+        assert!(!amd.runtime_suitability(UpscalerKind::DlssLateWarp, &cfg, true).is_compatible());
     }
 }

@@ -41,7 +41,15 @@ pub const AUTO_ON_OFF: [(&str, &str); 3] = [
     ("auto", "Auto (Safe Off)"),
     ("on", "Force On (Experimental)"),
 ];
-pub const NR_SCALES: [&str; 3] = ["100%", "75%", "50%"];
+pub const NR_SCALES: [&str; 4] = ["100%", "75%", "50%", "25%"];
+pub const FRAME_WARP_REACHES: [&str; 6] = ["1.0", "1.5", "1.9", "2.5", "3.0", "4.0"];
+pub const SUBRENDER_WORKERS: [(u8, &str); 5] = [
+    (0, "Auto (CPU-aware)"),
+    (5, "5 (Stock)"),
+    (6, "6 threads"),
+    (7, "7 threads"),
+    (8, "8 threads"),
+];
 pub const ANISOTROPY_VALUES: [(&str, &str); 4] = [
     ("default", "Default (Game)"),
     ("4", "4x Floor"),
@@ -170,6 +178,10 @@ pub struct AppConfig {
     pub dlss_rr: bool,
     pub dlss_nr: bool,
     pub dlss_nr_scale: String,
+    pub frame_warp: bool,
+    pub frame_warp_reach: String,
+    pub rain_fix: bool,
+    pub subrender_workers: u8,
     pub hdr: bool,
     pub first_person_fov: String,
     pub frame_generation: String,
@@ -269,6 +281,10 @@ impl Default for AppConfig {
             dlss_rr: false,
             dlss_nr: false,
             dlss_nr_scale: "100%".to_string(),
+            frame_warp: false,
+            frame_warp_reach: "1.9".to_string(),
+            rain_fix: false,
+            subrender_workers: 0,
             hdr: false,
             first_person_fov: "default".to_string(),
             frame_generation: "off".to_string(),
@@ -506,7 +522,7 @@ impl AppConfig {
             let _ = std::fs::create_dir_all(parent);
         }
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, json);
+            let _ = crate::backend::atomic_write_retry(&path, json.as_bytes());
         }
     }
 

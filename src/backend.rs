@@ -227,6 +227,7 @@ pub fn to_wine_path(path: &Path) -> String {
 pub enum UpscalerKind {
     Dlss,
     DlssRr,
+    DlssLateWarp,
     Fsr,
     Streamline,
     DlssNrRtx50,
@@ -234,9 +235,10 @@ pub enum UpscalerKind {
 }
 
 impl UpscalerKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Dlss,
         Self::DlssRr,
+        Self::DlssLateWarp,
         Self::Fsr,
         Self::Streamline,
         Self::DlssNrRtx50,
@@ -247,6 +249,7 @@ impl UpscalerKind {
         match self {
             Self::Dlss => "NVIDIA DLSS (~59 MB)",
             Self::DlssRr => "NVIDIA DLSS Ray Reconstruction (~105 MB)",
+            Self::DlssLateWarp => "NVIDIA Reflex 2 Frame Warp 310.7 (~0.9 MB)",
             Self::Fsr => "AMD FSR 3.1 (~84 MB)",
             Self::Streamline => "NVIDIA Streamline + DLSS-G (276 MB -> 10 MB)",
             Self::DlssNrRtx50 => "DLSS 5 Neural Rendering (RTX 50, Signed)",
@@ -257,6 +260,7 @@ impl UpscalerKind {
     pub fn repo(self) -> &'static str {
         match self {
             Self::Dlss | Self::DlssRr => "NVIDIA/DLSS",
+            Self::DlssLateWarp => "skuza-oss/vodka-runtimes",
             Self::Fsr => "GPUOpen-LibrariesAndSDKs/FidelityFX-SDK",
             Self::Streamline => "NVIDIA-RTX/Streamline",
             Self::DlssNrRtx50 | Self::DlssNrCompat => "ShyVortex/dlss-unlocked",
@@ -266,18 +270,33 @@ impl UpscalerKind {
     pub fn pinned_tag(self) -> &'static str {
         match self {
             Self::Dlss | Self::DlssRr => "v310.9.16",
+            Self::DlssLateWarp => "latewarp-310.7",
             Self::Fsr => "v2.4.0",
             Self::Streamline => "v2.14.16",
             Self::DlssNrRtx50 | Self::DlssNrCompat => "NR-v0.10.11",
         }
     }
 
+    /// True only when GitHub's `/releases/latest` matches this runtime's tag series.
+    pub fn tracks_latest_release(self) -> bool {
+        matches!(self, Self::Dlss | Self::Fsr | Self::Streamline)
+    }
+
     pub fn folder(self) -> &'static str {
         match self {
-            Self::Dlss | Self::DlssRr | Self::DlssNrRtx50 => "dlss",
+            Self::Dlss | Self::DlssRr | Self::DlssLateWarp | Self::DlssNrRtx50 => "dlss",
             Self::DlssNrCompat => "dlss-nr-compat",
             Self::Fsr => "fsr",
             Self::Streamline => "streamline",
+        }
+    }
+
+    pub fn version_file(self) -> &'static str {
+        match self {
+            Self::Dlss | Self::Fsr | Self::Streamline | Self::DlssNrCompat => "VERSION",
+            Self::DlssRr => "VERSION_RR",
+            Self::DlssLateWarp => "VERSION_LATEWARP",
+            Self::DlssNrRtx50 => "VERSION_NR",
         }
     }
 
@@ -285,6 +304,7 @@ impl UpscalerKind {
         match self {
             Self::Dlss => &["nvngx_dlss.dll"],
             Self::DlssRr => &["nvngx_dlssd.dll"],
+            Self::DlssLateWarp => &["nvngx_latewarp.dll"],
             Self::DlssNrRtx50 | Self::DlssNrCompat => &["nvngx_dlssnr.dll"],
             Self::Fsr => &[
                 "amd_fidelityfx_loader_dx12.dll",
@@ -312,14 +332,21 @@ pub fn upscaler_version(cfg: &AppConfig, kind: UpscalerKind) -> Option<String> {
     if !upscaler_present(cfg, kind) {
         return None;
     }
-    let path = cfg.install_dir.join("bin").join(kind.folder()).join("VERSION");
-    Some(
-        std::fs::read_to_string(path)
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "installed".to_string()),
-    )
+    let dir = cfg.install_dir.join("bin").join(kind.folder());
+    let primary = dir.join(kind.version_file());
+    let ver = std::fs::read_to_string(&primary)
+        .ok()
+        .or_else(|| {
+            if kind.version_file() != "VERSION" {
+                None
+            } else {
+                std::fs::read_to_string(dir.join("VERSION")).ok()
+            }
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| kind.pinned_tag().to_string());
+    Some(ver)
 }
 
 fn http_agent() -> ureq::Agent {
@@ -428,7 +455,11 @@ fn install_one_upscaler(cfg: &AppConfig, kind: UpscalerKind, tx: &Sender<LogEntr
     let dir = cfg.install_dir.join("bin").join(kind.folder());
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let tok = resolve_token(&cfg.github_token);
-    let rel = latest_release(kind.repo(), tok.as_deref());
+    let rel = if kind.tracks_latest_release() {
+        latest_release(kind.repo(), tok.as_deref())
+    } else {
+        None
+    };
     let tag = rel.as_ref().map_or_else(|| kind.pinned_tag().to_string(), |r| r.tag_name.clone());
     let is_pinned = tag == kind.pinned_tag();
 
@@ -439,10 +470,16 @@ fn install_one_upscaler(cfg: &AppConfig, kind: UpscalerKind, tx: &Sender<LogEntr
             download_upscaler_file(&url, &dir.join("nvngx_dlss.dll"), sha, true, tx)?;
         }
         UpscalerKind::DlssRr => {
-            // VODKA v0.7.3 pinned NVIDIA DLSS Ray Reconstruction 310.9.16 DLL.
+            // VODKA v0.7.3+ pinned NVIDIA DLSS Ray Reconstruction 310.9.16 DLL.
             let url = "https://github.com/NVIDIA/DLSS/raw/9981c6350dc58c0ce21f024fd65e31e851c31689/lib/Windows_x86_64/rel/nvngx_dlssd.dll";
             let sha = Some("b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee");
             download_upscaler_file(url, &dir.join("nvngx_dlssd.dll"), sha, true, tx)?;
+        }
+        UpscalerKind::DlssLateWarp => {
+            // VODKA v0.7.5 NVIDIA Authenticode-signed Reflex 2 Frame Warp 310.7.0.0 DLL (strict SHA-256).
+            let url = "https://github.com/skuza-oss/vodka-runtimes/releases/download/latewarp-310.7/nvngx_latewarp.dll";
+            let sha = Some("4cd075c1602458f731480db39c8c84965fb15c36e77c5ecc3304a6c199a893d2");
+            download_upscaler_file(url, &dir.join("nvngx_latewarp.dll"), sha, true, tx)?;
         }
         UpscalerKind::DlssNrRtx50 | UpscalerKind::DlssNrCompat => {
             // VODKA v0.7.3 SHA-256-pinned DLSS 5 Neural Rendering archive (only extracts the exact verified DLL).
@@ -529,8 +566,28 @@ fn install_one_upscaler(cfg: &AppConfig, kind: UpscalerKind, tx: &Sender<LogEntr
             push_log(tx, LogKind::Info, format!("Extracted Streamline {tag} DLLs into {}", dir.display()));
         }
     }
-    let _ = std::fs::write(dir.join("VERSION"), &tag);
+    let _ = std::fs::write(dir.join(kind.version_file()), &tag);
     Ok(tag)
+}
+
+pub fn remove_upscaler(cfg: &AppConfig, kind: UpscalerKind, tx: &Sender<LogEntry>) {
+    let dir = cfg.install_dir.join("bin").join(kind.folder());
+    let mut removed = 0usize;
+    for name in kind.files() {
+        let p = dir.join(name);
+        if p.exists() && std::fs::remove_file(&p).is_ok() {
+            removed += 1;
+        }
+    }
+    let vf = dir.join(kind.version_file());
+    if vf.exists() {
+        let _ = std::fs::remove_file(&vf);
+    }
+    push_log(
+        tx,
+        LogKind::Setup,
+        format!("Removed {} ({removed} file(s) from bin/{}).", kind.label(), kind.folder()),
+    );
 }
 
 pub fn download_upscalers(cfg: AppConfig, kinds: Vec<UpscalerKind>, tx: Sender<LogEntry>, busy: Arc<AtomicBool>) {
@@ -912,6 +969,35 @@ pub fn is_newer(latest: &str, have: &str) -> bool {
     nums(latest) > nums(have)
 }
 
+/// Atomically writes `data` to `path`, retrying transient `PermissionDenied`
+/// errors caused by Windows antivirus scanners briefly holding the target file.
+pub fn atomic_write_retry(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+    let mut retries = 20u8;
+    loop {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && retries > 0 => {
+                retries -= 1;
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        }
+    }
+}
+
 /// Writes options.ini beside bin\, as the package's own scripts do.
 pub fn write_options(cfg: &AppConfig) {
     let text = format!(
@@ -928,7 +1014,7 @@ pub fn write_options(cfg: &AppConfig) {
         cfg.licenses.ini()
     );
     let _ = std::fs::create_dir_all(&cfg.install_dir);
-    let _ = std::fs::write(cfg.install_dir.join("options.ini"), text);
+    let _ = atomic_write_retry(&cfg.install_dir.join("options.ini"), text.as_bytes());
 }
 
 pub fn read_bindings(cfg: &AppConfig) -> String {
@@ -937,7 +1023,7 @@ pub fn read_bindings(cfg: &AppConfig) -> String {
 
 pub fn write_bindings(cfg: &AppConfig, text: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(&cfg.install_dir)?;
-    std::fs::write(cfg.install_dir.join("bindings.ini"), text)
+    atomic_write_retry(&cfg.install_dir.join("bindings.ini"), text.as_bytes())
 }
 
 pub fn clear_shader_cache(cfg: &AppConfig, tx: &Sender<LogEntry>) {
@@ -962,7 +1048,7 @@ pub fn dir_size_mb(path: &Path) -> u64 {
     walk(path) / 1_048_576
 }
 
-fn apply_env(cmd: &mut Command, cfg: &AppConfig) {
+fn apply_env(cmd: &mut Command, cfg: &AppConfig, for_play: bool) {
     let root = &cfg.install_dir;
     let cache = cfg.effective_cache_dir();
     let (data, logs) = (root.join("data"), root.join("logs"));
@@ -1012,6 +1098,19 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig) {
             cmd.env("LARP_NEURAL_RENDERING_SCALE", cfg.dlss_nr_scale.trim());
         }
     }
+    if cfg.frame_warp && cfg.safe_mode == 0 {
+        cmd.env("LARP_FRAME_WARP", "1");
+        let reach = cfg.frame_warp_reach.trim();
+        if !reach.is_empty() && reach != "1.9" {
+            cmd.env("LARP_FRAME_WARP_MAX_DEG", reach);
+        }
+    }
+    if for_play && cfg.rain_fix && cfg.safe_mode == 0 {
+        cmd.env("LARP_RAIN_FIX", "1");
+    }
+    if (5..=8).contains(&cfg.subrender_workers) {
+        cmd.env("LARP_SUBRENDER_WORKERS", cfg.subrender_workers.to_string());
+    }
     if cfg.hdr {
         cmd.env("LARP_HDR", "1");
     }
@@ -1032,7 +1131,7 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig) {
     }
     cmd.env("LARP_HEAP_AHEAD", if cfg.heap_ahead && cfg.safe_mode == 0 { "1" } else { "0" });
     cmd.env("LARP_DESCRIPTOR_STRIPES", cfg.descriptor_stripes.to_string());
-    // Infinite v1.1.0 (VODKA v0.7.3 + SHADDER v10.0 + Port-Gellhorn v0.13.1) switches
+    // Infinite v1.2.0 (VODKA v0.7.5 + SHADDER v10.0 + Port-Gellhorn) switches
     match cfg.defer_lists.as_str() {
         "off" => {
             cmd.env("LARP_DEFER_LISTS", "0");
@@ -1068,7 +1167,7 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig) {
         cmd.env("VODKA_BATCH_DETILE", "1");
     }
     cmd.env("LARP_RESIDENCY_PRIORITY", if cfg.residency_priority { "1" } else { "0" });
-    cmd.env("LARP_RECORD_ORDER", if cfg.record_order && cfg.safe_mode == 0 { "1" } else { "0" });
+    cmd.env("LARP_SUBRENDER_LPT", if cfg.record_order && cfg.safe_mode == 0 { "dynamic" } else { "0" });
     cmd.env("LARP_HAIR_TILE_SHADOWS", if cfg.hair_tile_shadows { "on" } else { "off" });
     if cfg.safe_mode >= 1 {
         cmd.env("LARP_RT_HOLD_FRAMES", "300");
@@ -1361,7 +1460,7 @@ pub fn launch_game(
             c
         };
         cmd.current_dir(&cfg.install_dir).args(&args);
-        apply_env(&mut cmd, &cfg);
+        apply_env(&mut cmd, &cfg, true);
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let mode_note = match cfg.safe_mode {
@@ -1518,7 +1617,7 @@ pub fn prepare_shaders(cfg: AppConfig, running: RunningChild, tx: Sender<LogEntr
         c
     };
     cmd.current_dir(&cfg.install_dir).args(&args);
-    apply_env(&mut cmd, &cfg);
+    apply_env(&mut cmd, &cfg, false);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     push_log(&tx, LogKind::Setup, "Starting shader warm-up...");
@@ -2320,5 +2419,47 @@ mod tests {
             strip_ansi(raw),
             "2026-12-14T05:12:00.140345Z  INFO larp: Infinite v1.0.0 build build=\"VODKA-BUILD-ID:dev;\""
         );
+    }
+
+    #[test]
+    fn atomic_write_retry_creates_and_replaces_without_leaving_temp() {
+        let tmp = std::env::temp_dir().join(format!("inf-test-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let target = tmp.join("settings.ini");
+        atomic_write_retry(&target, b"first").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"first");
+        atomic_write_retry(&target, b"second").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"second");
+        let entries: Vec<_> = std::fs::read_dir(&tmp).unwrap().flatten().collect();
+        assert_eq!(entries.len(), 1);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dlss_folder_runtimes_have_distinct_version_files_and_latewarp_is_pinned() {
+        let mut dlss_ver_files = std::collections::HashSet::new();
+        for kind in UpscalerKind::ALL {
+            if kind.folder() == "dlss" {
+                assert!(
+                    dlss_ver_files.insert(kind.version_file()),
+                    "duplicate version file {} in dlss/",
+                    kind.version_file()
+                );
+            }
+        }
+        assert_eq!(UpscalerKind::DlssLateWarp.files(), &["nvngx_latewarp.dll"]);
+        assert_eq!(UpscalerKind::DlssLateWarp.pinned_tag(), "latewarp-310.7");
+        assert!(!UpscalerKind::DlssLateWarp.tracks_latest_release());
+    }
+
+    #[test]
+    fn legacy_config_deserializes_with_safe_v090_defaults() {
+        let cfg: AppConfig = serde_json::from_str(r#"{"frame_rate":60,"upscaler":"dlss"}"#).unwrap();
+        assert!(!cfg.frame_warp);
+        assert_eq!(cfg.frame_warp_reach, "1.9");
+        assert!(!cfg.rain_fix);
+        assert_eq!(cfg.subrender_workers, 0);
+        assert!(cfg.record_order);
+        assert!(crate::config::NR_SCALES.contains(&"25%"));
     }
 }
